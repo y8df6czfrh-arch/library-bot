@@ -32,7 +32,6 @@ async def keep_alive_ping():
             await asyncio.sleep(120)
 
 TOKEN = "9199475753:AAEnyWK24Ux2uZKVAiNuWX5xI-yXwJlHRuc"
-TOKEN = os.getenv("TG_BOT_TOKEN")
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
