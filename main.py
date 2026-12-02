@@ -31,7 +31,7 @@ async def keep_alive_ping():
                 print(f"[ПИНГ] Ошибка: {e}")
             await asyncio.sleep(120)
 
-TOKEN = "9199475753:AAEnyWK24Ux2uZKVAiNuWX5xI-yXwJlHRuc"
+TOKEN = os.getenv("TG_TOKEN")
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
