@@ -1,37 +1,37 @@
-from os.path import exists
-from json import loads, dumps
-from hashlib import sha256
+import json
+import hashlib
+import os
 from datetime import datetime
 
-logs = 'logs.jsonl'
+LOG_FILE = "logs.jsonl"
+GENESIS_HASH = "0" * 64
 
 def get_last_hash():
-    if not exists(logs): return '0' * 64
-    with open(logs, 'r', encoding='utf-8') as f:
+    if not os.path.exists(LOG_FILE):
+        return GENESIS_HASH
+    with open(LOG_FILE, "r", encoding="utf-8") as f:
         lines = f.readlines()
-    if not lines: return '0' * 64
-    last_record = loads(lines[-1].strip())
-    return last_record['hash']
+    if not lines:
+        return GENESIS_HASH
+    last_record = json.loads(lines[-1].strip())
+    return last_record["hash"]
 
-def calculate_hash(record: dict):
-    raw = dumps(record,sort_keys=True,ensure_ascii=False)
-    return sha256(raw.encode('utf-8')).hexdigest()
+def calculate_hash(record: dict) -> str:
+    record_copy = record.copy()
+    record_copy.pop("hash", None)
+    raw = json.dumps(record_copy, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-def log_event(category: str,activity: str, action: str, case_id: str = 'case_1'):
-    record = {'timestamp': datetime.now().isoformat(),
-              'category': category,
-              'action': action,
-              'case_id': case_id,
-              'activity': activity,
-              'prev_hash': get_last_hash()
-              }
-    record['hash'] = calculate_hash(record)
-
-    with open(logs, 'a', encoding='utf-8') as f:
-        f.write(dumps(record,ensure_ascii=False) + '\n')
-
-
-if __name__ == '__main__':
-    log_event('вопрос по бз', 'режим работы', 'answered', 'test_1')
-    log_event('жалоба', 'сломана розетка', 'escalated', 'test_2')
-    print('Логи записаны')
+def log_event(category: str, action: str, case_id: str):
+    """F5: Логирование без персональных данных"""
+    record = {
+        "timestamp": datetime.now().isoformat(),
+        "case_id": case_id,
+        "category": category,
+        "action": action,
+        "prev_hash": get_last_hash()
+    }
+    record["hash"] = calculate_hash(record)
+    
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
