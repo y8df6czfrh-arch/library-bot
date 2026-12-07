@@ -35,16 +35,15 @@ LIBRARIAN_PASS = getenv("LIBRARIAN_PASSWORD", "admin123")
 GITHUB_TOKEN = getenv("GITHUB_TOKEN")
 GIST_ID = getenv("GIST_ID")
 GIST_FILENAME = "bot_data.json"
-RENDER_URL = getenv("RENDER_EXTERNAL_URL") # Для пинга
+RENDER_URL = getenv("RENDER_EXTERNAL_URL")
 
 db_cache = {}
-db_dirty = False # Флаг, показывающий, что данные изменились и их надо сохранить
+db_dirty = False 
+db_is_loaded = False # <--- ЗАЩИТА: Флаг успешной загрузки
 user_popular_cache = {} 
 
-# --- Фильтр мата (Regex) ---
 PROFANITY_REGEX = re.compile(r'(?i)(ху[йяе]|пизд|бля[дт]|еб[аеу]|залуп|мудак|мудил|пидор|шлюх|дроч|гандон|сучар|сукин|манда|вагин|жоп[аыу]|г[ао]вн|срак)')
 
-# База знаний
 try:
     with open("kb.json", "r", encoding="utf-8") as f:
         KNOWLEDGE_BASE = json.load(f)
@@ -59,7 +58,6 @@ class BotStates(StatesGroup):
     user_chat = State()
     librarian_chat = State()
 
-# --- Системный промпт ---
 SYSTEM_PROMPT = f"""Ты — ИИ-помощник библиотеки университета. 
 Твоя задача — отвечать на вопросы студентов, используя ТОЛЬКО предоставленную базу знаний.
 
@@ -89,7 +87,6 @@ SYSTEM_PROMPT = f"""Ты — ИИ-помощник библиотеки унив
   "need_human": true/false
 }}"""
 
-# --- Базовые функции Gist ---
 def get_default_cache():
     return {
         "users": {}, "histories": {}, "escalations": {},
@@ -101,37 +98,59 @@ def mark_dirty():
     db_dirty = True
 
 async def load_data_from_gist():
-    global db_cache
+    global db_cache, db_is_loaded
     print("--> Загрузка данных из Gist...", flush=True)
     url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
+    
     try:
         timeout = aiohttp.ClientTimeout(total=15)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url, headers=headers) as response:
                 if response.status == 200:
                     data = await response.json()
-                    content_str = data["files"][GIST_FILENAME]["content"]
-                    if not content_str.strip():
+                    
+                    if GIST_FILENAME not in data["files"]:
+                        print(f"--> КРИТИЧЕСКАЯ ОШИБКА: В Gist нет файла '{GIST_FILENAME}'.", flush=True)
                         db_cache = get_default_cache()
+                        db_is_loaded = False # Запрещаем сохранение
+                        return
+
+                    content_str = data["files"][GIST_FILENAME].get("content", "")
+                    
+                    if not content_str or content_str.strip() == "{}":
+                        print("--> Gist пуст. Создаем базовую структуру.", flush=True)
+                        db_cache = get_default_cache()
+                        db_is_loaded = True # Тут можно сохранять, так как файл реально пустой
                     else:
-                        db_cache = json.loads(content_str)
-                    print("--> Данные успешно загружены из Gist.", flush=True)
+                        try:
+                            db_cache = json.loads(content_str)
+                            print("--> Данные успешно загружены из Gist.", flush=True)
+                            db_is_loaded = True
+                        except json.JSONDecodeError:
+                            print("--> ОШИБКА: JSON в Gist поврежден. Не сохраняем, чтобы не затереть!", flush=True)
+                            db_cache = get_default_cache()
+                            db_is_loaded = False
                 else:
-                    print(f"--> Ошибка загрузки Gist: {response.status}", flush=True)
+                    print(f"--> Ошибка загрузки Gist. Статус: {response.status} (Проверь токен!)", flush=True)
                     db_cache = get_default_cache()
+                    db_is_loaded = False
     except Exception as e:
         print(f"--> Исключение при загрузке из Gist: {e}", flush=True)
         db_cache = get_default_cache()
+        db_is_loaded = False
     
-    # Проверка на наличие всех ключей
     for key, val in get_default_cache().items():
         if key not in db_cache: db_cache[key] = val
 
 async def save_data_to_gist():
     global db_dirty
+    # ЗАЩИТА: Если данные не были загружены при старте, НЕ СОХРАНЯЕМ их (чтобы не затереть базу)
+    if not db_is_loaded:
+        print("--> ПОПЫТКА СОХРАНЕНИЯ ОТМЕНЕНА: База не была загружена.", flush=True)
+        return
+        
     if not GITHUB_TOKEN or not GIST_ID:
-        print("КРИТИЧЕСКАЯ ОШИБКА: Нет токена или ID Gist!", flush=True)
         return
         
     url = f"https://api.github.com/gists/{GIST_ID}"
@@ -149,28 +168,23 @@ async def save_data_to_gist():
     except Exception as e:
         print(f"--> Исключение при сохранении Gist: {e}", flush=True)
 
-# --- Фоновые задачи ---
 async def auto_save_loop():
-    """Сохраняет данные в Gist раз в 10 секунд, если были изменения."""
     while True:
         await asyncio.sleep(10)
-        if db_dirty:
+        if db_dirty and db_is_loaded:
             await save_data_to_gist()
 
 async def keep_alive_loop():
-    """Пингует сам себя, чтобы Render не засыпал (если указан RENDER_EXTERNAL_URL)."""
-    if not RENDER_URL:
-        return
+    if not RENDER_URL: return
     while True:
-        await asyncio.sleep(300) # 10 минут
+        await asyncio.sleep(600)
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(RENDER_URL) as resp:
                     print(f"--> Keep-alive ping: {resp.status}", flush=True)
-        except Exception:
-            pass
+        except Exception: pass
 
-# --- Обертки для работы с данными ---
+# --- Обертки ---
 async def get_user_role(user_id: int) -> str | None:
     return db_cache.get("users", {}).get(str(user_id))
 
@@ -219,7 +233,6 @@ def update_popular_queries(topic: str):
         db_cache["popular_queries"] = dict(sorted_pq)
     mark_dirty()
 
-# --- Таймер ---
 async def run_live_timer(status_message: types.Message):
     seconds = 0
     try:
@@ -230,7 +243,6 @@ async def run_live_timer(status_message: types.Message):
             except Exception: pass
     except asyncio.CancelledError: pass
 
-# --- Основная логика нейросети ---
 async def process_user_query(message: types.Message, user_text: str, state: FSMContext):
     user_id = message.from_user.id
     case_id = str(uuid.uuid4())[:8]
@@ -299,7 +311,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         logging.error(f"Ошибка LLM: {e}")
         await message.answer("Извините, произошла ошибка.")
 
-# --- Обработчики команд ---
+# --- Хэндлеры ---
 @dp.message(Command("reset"))
 async def cmd_reset(message: types.Message):
     await clear_history(message.from_user.id)
@@ -367,7 +379,6 @@ async def check_password(message: types.Message, state: FSMContext):
     else:
         await message.answer("❌ Неверный пароль.")
 
-# --- Популярные запросы ---
 @dp.callback_query(F.data == "show_popular")
 async def show_popular_queries(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
@@ -402,7 +413,6 @@ async def process_popular_click(callback: types.CallbackQuery, state: FSMContext
     else:
         await callback.message.answer("❌ Список устарел. Нажмите кнопку еще раз.")
 
-# --- Обработчики сообщений ---
 @dp.message(BotStates.user_chat, F.text)
 async def handle_user_message(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
@@ -446,7 +456,6 @@ async def handle_librarian_reply(message: types.Message, state: FSMContext):
     else:
         await message.answer("❌ Связь с вопросом потеряна.")
 
-# --- Веб-сервер ---
 async def handle_ping(request):
     return web.Response(text="Bot is running!")
 
@@ -464,17 +473,12 @@ async def main():
     logging.basicConfig(level=logging.INFO)
     print("=== БОТ ЗАПУЩЕН ===", flush=True)
     
-    # 1. СТРОГО ЖДЕМ загрузку из Gist, иначе бот перезапишет пустотой!
     await load_data_from_gist()
     
-    # 2. Запускаем фоновые задачи
     asyncio.create_task(auto_save_loop())
     asyncio.create_task(keep_alive_loop())
-    
-    # 3. Запускаем веб-сервер (для Render)
     await start_web_server()
     
-    # 4. Запускаем бота
     print("--> Запускаем polling Telegram...", flush=True)
     await dp.start_polling(bot)
 
