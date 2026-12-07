@@ -33,7 +33,7 @@ client = AsyncOpenAI(
 )
 
 # Имя модели Groq (llama-3.3-70b-versatile - отличная бесплатная модель)
-MODEL_NAME = "llama-3.3-70b-versatile"
+MODEL_NAME = "openai/gpt-oss-20b"
 
 LIBRARIAN_PASS = getenv("LIBRARIAN_PASSWORD", "admin123")
 GITHUB_TOKEN = getenv("GITHUB_TOKEN")
