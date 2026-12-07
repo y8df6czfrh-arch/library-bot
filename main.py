@@ -5,9 +5,10 @@ import uuid
 import os
 import time
 import re
-import aiosqlite
 from os import getenv
 from dotenv import load_dotenv
+
+import gists  # Новая библиотека для работы с Gist
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command, StateFilter
@@ -25,8 +26,6 @@ load_dotenv()
 # --- Инициализация ---
 bot = Bot(token=getenv("TG_TOKEN"))
 dp = Dispatcher(storage=MemoryStorage())
-
-# ВАЖНО: Добавлен timeout=30.0, чтобы бот не зависал навсегда
 client = AsyncOpenAI(
     base_url=getenv("LLM_BASE_URL"),
     api_key=getenv("LLM_API_KEY"),
@@ -34,7 +33,15 @@ client = AsyncOpenAI(
 )
 
 LIBRARIAN_PASS = getenv("LIBRARIAN_PASSWORD", "admin123")
-DB_FILE = "bot.db"
+
+# --- Инициализация Gist-клиента ---
+GIST_ID = getenv("GIST_ID")
+GIST_FILENAME = "bot_data.json"
+gist_client = gists.Client(getenv("GITHUB_TOKEN"))
+
+# Глобальный кэш данных для быстрого доступа
+# Структура: {"users": {user_id: role}, "histories": {user_id: [...]}, "escalations": {"lib_id:msg_id": user_id}}
+db_cache = {}
 
 # База знаний
 try:
@@ -79,47 +86,65 @@ SYSTEM_PROMPT = f"""Ты — ИИ-помощник библиотеки унив
   "need_human": true/false
 }}"""
 
-# --- Инициализация БД ---
-async def init_db():
-    async with aiosqlite.connect(DB_FILE) as db:
-        await db.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, role TEXT)")
-        await db.execute("CREATE TABLE IF NOT EXISTS histories (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, content TEXT)")
-        await db.execute("CREATE TABLE IF NOT EXISTS escalations (lib_id INTEGER, msg_id INTEGER, user_id INTEGER, PRIMARY KEY(lib_id, msg_id))")
-        await db.commit()
+# --- Функции для работы с Gist (вместо SQL) ---
+async def load_data_from_gist():
+    """Загружает данные из Gist при старте."""
+    global db_cache
+    try:
+        gist = await gist_client.get_gist(GIST_ID)
+        # Получаем содержимое файла
+        content_str = gist.files[GIST_FILENAME].content
+        db_cache = json.loads(content_str)
+        logging.info("Данные успешно загружены из Gist.")
+    except Exception as e:
+        logging.warning(f"Не удалось загрузить данные из Gist (возможно, он пуст). Будет создана новая структура. Ошибка: {e}")
+        # Создаем базовую структуру, если файл пуст или отсутствует
+        db_cache = {"users": {}, "histories": {}, "escalations": {}}
 
-# --- Вспомогательные функции БД ---
-async def get_user_role(user_id: int) -> str:
-    async with aiosqlite.connect(DB_FILE) as db:
-        async with db.execute("SELECT role FROM users WHERE user_id = ?", (user_id,)) as cursor:
-            row = await cursor.fetchone()
-            return row[0] if row else None
+async def save_data_to_gist():
+    """Сохраняет текущий кэш данных в Gist."""
+    try:
+        content_str = json.dumps(db_cache, ensure_ascii=False, indent=2)
+        # Редактируем файл в Gist
+        await gist_client.edit_gist(GIST_ID, files={GIST_FILENAME: {"content": content_str}})
+        logging.info("Данные успешно сохранены в Gist.")
+    except Exception as e:
+        logging.error(f"ОШИБКА СОХРАНЕНИЯ В GIST: {e}")
+
+# --- Обертки для удобной работы (аналоги SQL-функций) ---
+async def get_user_role(user_id: int) -> str | None:
+    return db_cache.get("users", {}).get(str(user_id))
 
 async def set_user_role(user_id: int, role: str):
-    async with aiosqlite.connect(DB_FILE) as db:
-        await db.execute("INSERT OR REPLACE INTO users (user_id, role) VALUES (?, ?)", (user_id, role))
-        await db.commit()
+    if "users" not in db_cache: db_cache["users"] = {}
+    db_cache["users"][str(user_id)] = role
+    await save_data_to_gist()
 
 async def get_history(user_id: int) -> list:
-    async with aiosqlite.connect(DB_FILE) as db:
-        async with db.execute("SELECT role, content FROM histories WHERE user_id = ? ORDER BY id DESC LIMIT 4", (user_id,)) as cursor:
-            rows = await cursor.fetchall()
-            return [{"role": r[0], "content": r[1]} for r in reversed(rows)]
+    # Возвращаем последние 4 сообщения
+    hist = db_cache.get("histories", {}).get(str(user_id), [])
+    return hist[-4:]
 
 async def add_history(user_id: int, role: str, content: str):
-    async with aiosqlite.connect(DB_FILE) as db:
-        await db.execute("INSERT INTO histories (user_id, role, content) VALUES (?, ?, ?)", (user_id, role, content))
-        await db.commit()
+    if "histories" not in db_cache: db_cache["histories"] = {}
+    if str(user_id) not in db_cache["histories"]:
+        db_cache["histories"][str(user_id)] = []
+    
+    db_cache["histories"][str(user_id)].append({"role": role, "content": content})
+    
+    # Ограничиваем историю 10 сообщениями, чтобы не раздувать файл
+    if len(db_cache["histories"][str(user_id)]) > 10:
+        db_cache["histories"][str(user_id)] = db_cache["histories"][str(user_id)][-10:]
+        
+    await save_data_to_gist()
 
 async def clear_history(user_id: int):
-    async with aiosqlite.connect(DB_FILE) as db:
-        await db.execute("DELETE FROM histories WHERE user_id = ?", (user_id,))
-        await db.commit()
+    if "histories" in db_cache and str(user_id) in db_cache["histories"]:
+        db_cache["histories"][str(user_id)] = []
+        await save_data_to_gist()
 
 async def get_active_librarians() -> list:
-    async with aiosqlite.connect(DB_FILE) as db:
-        async with db.execute("SELECT user_id FROM users WHERE role = 'librarian'") as cursor:
-            rows = await cursor.fetchall()
-            return [r[0] for r in rows]
+    return [int(uid) for uid, role in db_cache.get("users", {}).items() if role == 'librarian']
 
 # --- Фоновая задача для живого таймера ---
 async def run_live_timer(status_message: types.Message):
@@ -219,7 +244,6 @@ async def handle_user_message(message: types.Message, state: FSMContext):
     try:
         messages_for_llm = [{"role": "system", "content": SYSTEM_PROMPT}] + history
         
-        # Теперь запрос оборвется через 30 секунд, если нейросеть не ответит
         response = await client.chat.completions.create(
             model=getenv("LLM_MODEL"),
             messages=messages_for_llm,
@@ -228,20 +252,15 @@ async def handle_user_message(message: types.Message, state: FSMContext):
         )
         
         elapsed_time = time.time() - start_time
-
-        # Отменяем таймер ДО отправки ответа
         timer_task.cancel()
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
+        try: await status_msg.delete()
+        except Exception: pass
 
         result = json.loads(response.choices[0].message.content)
         category = result.get("category", "непонятно/вне темы")
         answer = result.get("answer", "Извините, я не смог найти ответ.")
         need_human = result.get("need_human", False)
 
-        # Очистка от манго
         answer = re.sub(r'(?i)манго', '', answer).strip()
         answer = answer.replace("  ", " ")
 
@@ -261,9 +280,11 @@ async def handle_user_message(message: types.Message, state: FSMContext):
                     text=f"❓ **Новый вопрос** (Кейс {case_id})\nКатегория: {category}\n\nТекст: {user_text}\n\n_Чтобы ответить, сделайте Reply._",
                     parse_mode="Markdown"
                 )
-                async with aiosqlite.connect(DB_FILE) as db:
-                    await db.execute("INSERT OR REPLACE INTO escalations (lib_id, msg_id, user_id) VALUES (?, ?, ?)", (lib_id, sent_msg.message_id, user_id))
-                    await db.commit()
+                # Сохраняем связку в кэш и Gist
+                if "escalations" not in db_cache: db_cache["escalations"] = {}
+                db_cache["escalations"][f"{lib_id}:{sent_msg.message_id}"] = user_id
+            
+            await save_data_to_gist() # Сохраняем изменения
         else:
             action = "answered"
             await message.answer(answer)
@@ -272,22 +293,13 @@ async def handle_user_message(message: types.Message, state: FSMContext):
 
     except asyncio.TimeoutError:
         timer_task.cancel()
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
-        # Удаляем вопрос из истории, раз не получили ответ
-        async with aiosqlite.connect(DB_FILE) as db:
-            await db.execute("DELETE FROM histories WHERE user_id = ? ORDER BY id DESC LIMIT 1", (user_id,))
-            await db.commit()
-        await message.answer("⏳ Нейросеть слишком долго думает. Попробуйте переформулировать вопрос или зайдите позже.")
-
+        try: await status_msg.delete()
+        except Exception: pass
+        await message.answer("⏳ Нейросеть слишком долго думает. Попробуйте переформулировать вопрос.")
     except Exception as e:
         timer_task.cancel()
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
+        try: await status_msg.delete()
+        except Exception: pass
         logging.error(f"Ошибка LLM: {e}")
         await message.answer("Извините, произошла ошибка при обработке запроса.")
 
@@ -300,11 +312,9 @@ async def handle_librarian_reply(message: types.Message, state: FSMContext):
 
     lib_id = message.from_user.id
     msg_id = message.reply_to_message.message_id
+    key = f"{lib_id}:{msg_id}"
     
-    async with aiosqlite.connect(DB_FILE) as db:
-        async with db.execute("SELECT user_id FROM escalations WHERE lib_id = ? AND msg_id = ?", (lib_id, msg_id)) as cursor:
-            row = await cursor.fetchone()
-            user_id = row[0] if row else None
+    user_id = db_cache.get("escalations", {}).get(key)
 
     if user_id:
         try:
@@ -315,9 +325,10 @@ async def handle_librarian_reply(message: types.Message, state: FSMContext):
             )
             await message.answer("✅ Ответ успешно отправлен студенту!")
             
-            async with aiosqlite.connect(DB_FILE) as db:
-                await db.execute("DELETE FROM escalations WHERE lib_id = ? AND msg_id = ?", (lib_id, msg_id))
-                await db.commit()
+            # Удаляем связку
+            if "escalations" in db_cache and key in db_cache["escalations"]:
+                del db_cache["escalations"][key]
+                await save_data_to_gist()
                 
         except Exception as e:
             await message.answer(f"❌ Не удалось отправить сообщение. Ошибка: {e}")
@@ -341,7 +352,7 @@ async def start_web_server():
 async def main():
     logging.basicConfig(level=logging.INFO)
     print("Бот запущен...")
-    await init_db()
+    await load_data_from_gist()  # <-- Загружаем данные при старте
     await asyncio.gather(
         start_web_server(),
         dp.start_polling(bot)
