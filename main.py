@@ -25,15 +25,13 @@ load_dotenv()
 bot = Bot(token=getenv("TG_TOKEN"))
 dp = Dispatcher(storage=MemoryStorage())
 
-# Настраиваем клиент на Groq
 client = AsyncOpenAI(
     base_url="https://api.groq.com/openai/v1",
     api_key=getenv("GROQ_API_KEY"),
     timeout=30.0
 )
 
-# Имя модели Groq (llama-3.3-70b-versatile - отличная бесплатная модель)
-MODEL_NAME = "openai/gpt-oss-20b"
+MODEL_NAME = "openai/gpt-oss-20b" 
 
 LIBRARIAN_PASS = getenv("LIBRARIAN_PASSWORD", "admin123")
 GITHUB_TOKEN = getenv("GITHUB_TOKEN")
@@ -45,10 +43,8 @@ db_cache = {}
 db_is_loaded = False 
 user_popular_cache = {} 
 
-# Регулярка для мата
 PROFANITY_REGEX = re.compile(r'(?i)(ху[йяе]|пизд|бля[дт]|еб[аеу]|залуп|мудак|мудил|пидор|шлюх|дроч|гандон|сучар|сукин|манда|вагин|жоп[аыу]|г[ао]вн|срак)')
 
-# Загрузка базы знаний из файла
 try:
     with open("kb.json", "r", encoding="utf-8") as f:
         KNOWLEDGE_BASE = json.load(f)
@@ -63,21 +59,14 @@ class BotStates(StatesGroup):
     user_chat = State()
     waiting_clarification = State()
 
-# --- 2. РАБОТА С GIST (База данных) ---
+# --- 2. РАБОТА С GIST ---
 def get_default_cache():
-    return {
-        "users": {}, "histories": {}, "escalations": {},
-        "warnings": {}, "blocked": [], "popular_queries": {}
-    }
+    return {"users": {}, "histories": {}, "escalations": {}, "warnings": {}, "blocked": [], "popular_queries": {}}
 
 async def load_data_from_gist():
     global db_cache, db_is_loaded
-    print("--> Загрузка данных из Gist...", flush=True)
     if not GITHUB_TOKEN or not GIST_ID:
-        print("--> ОШИБКА: Нет GITHUB_TOKEN или GIST_ID. Работаем без БД.", flush=True)
-        db_cache = get_default_cache()
-        db_is_loaded = True 
-        return
+        db_cache = get_default_cache(); db_is_loaded = True; return
 
     url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
@@ -87,27 +76,14 @@ async def load_data_from_gist():
             async with session.get(url, headers=headers) as response:
                 if response.status == 200:
                     data = await response.json()
-                    if GIST_FILENAME not in data["files"]:
-                        db_cache = get_default_cache()
-                        db_is_loaded = True
-                        await save_data_to_gist()
-                        return
-                    content_str = data["files"][GIST_FILENAME].get("content", "")
-                    if not content_str or content_str.strip() == "{}":
-                        db_cache = get_default_cache()
-                    else:
+                    content_str = data["files"].get(GIST_FILENAME, {}).get("content", "")
+                    if content_str and content_str.strip() != "{}":
                         try: db_cache = json.loads(content_str)
                         except: db_cache = get_default_cache()
+                    else: db_cache = get_default_cache()
                     db_is_loaded = True
-                    print("--> База данных успешно загружена из Gist.", flush=True)
-                else:
-                    print(f"--> Ошибка загрузки Gist: {response.status}", flush=True)
-                    db_cache = get_default_cache()
-                    db_is_loaded = False
-    except Exception as e:
-        print(f"--> Исключение при загрузке Gist: {e}", flush=True)
-        db_cache = get_default_cache()
-        db_is_loaded = False
+                else: db_cache = get_default_cache(); db_is_loaded = False
+    except Exception: db_cache = get_default_cache(); db_is_loaded = False
     
     for key, val in get_default_cache().items():
         if key not in db_cache: db_cache[key] = val
@@ -121,15 +97,12 @@ async def save_data_to_gist():
     try:
         timeout = aiohttp.ClientTimeout(total=10)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.patch(url, headers=headers, json=payload) as response:
-                if response.status != 200:
-                    print(f"--> Ошибка сохранения Gist: {response.status}", flush=True)
-    except Exception as e: 
-        print(f"--> Ошибка сети при сохранении Gist: {e}", flush=True)
+            await session.patch(url, headers=headers, json=payload)
+    except Exception: pass
 
 async def auto_save_loop():
     while True:
-        await asyncio.sleep(15) # Сохраняем раз в 15 секунд
+        await asyncio.sleep(15)
         await save_data_to_gist()
 
 async def keep_alive_loop():
@@ -138,10 +111,10 @@ async def keep_alive_loop():
         await asyncio.sleep(600)
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(RENDER_URL) as resp: pass
+                await session.get(RENDER_URL)
         except Exception: pass
 
-# --- 3. ОБЕРТКИ ДЛЯ БАЗЫ ---
+# --- 3. ОБЕРТКИ ---
 async def get_user_role(user_id: int) -> str | None: return db_cache.get("users", {}).get(str(user_id))
 async def set_user_role(user_id: int, role: str): db_cache.setdefault("users", {})[str(user_id)] = role
 
@@ -168,28 +141,35 @@ async def add_warning(user_id: int) -> int:
 async def block_user(user_id: int):
     if user_id not in db_cache.setdefault("blocked", []): db_cache["blocked"].append(user_id)
 
-# --- 4. ЛОГИКА ТОПА ---
+# --- 4. СКРЫТАЯ БИБЛИОТЕКА (ТОП) ---
 def update_popular_queries(new_topic: str):
     if not new_topic or len(new_topic) < 3: return
     new_topic = new_topic.strip().capitalize()
     pq = db_cache.setdefault("popular_queries", {})
     
-    if not pq: pq[new_topic] = 1; return
+    if not pq: 
+        pq[new_topic] = 1
+        return
 
     existing_topics = list(pq.keys())
+    # Ищем совпадения с порогом 0.6 (60% схожести)
     matches = difflib.get_close_matches(new_topic, existing_topics, n=1, cutoff=0.6)
 
     if matches:
         matched_topic = matches[0]
         count = pq[matched_topic]
+        
+        # Если новая формулировка ДЛИННЕЕ и ПОНЯТНЕЕ (до 40 символов), заменяем старую
         if len(new_topic) > len(matched_topic) and len(new_topic) <= 40:
-            del pq[matched_topic]; pq[new_topic] = count + 1
+            del pq[matched_topic]
+            pq[new_topic] = count + 1
+            print(f"DEBUG: Заменена тема '{matched_topic}' на '{new_topic}'", flush=True)
         else:
             pq[matched_topic] = count + 1
     else:
         pq[new_topic] = 1
 
-# --- 5. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
+# --- 5. ВСПОМОГАТЕЛЬНЫЕ ---
 async def send_followup(chat_id: int):
     try:
         builder = InlineKeyboardBuilder()
@@ -212,7 +192,6 @@ async def send_to_librarian(user_id: int, original_text: str, final_text: str, c
     if not librarians:
         await bot.send_message(user_id, "(Сейчас нет библиотекарей онлайн).")
         return False
-    
     for lib_id in librarians:
         msg_text = f"❓ Вопрос (Кейс {case_id})\n\n"
         if original_text != final_text: msg_text += f"Изначальный запрос: {original_text}\n\n"
@@ -224,50 +203,28 @@ async def send_to_librarian(user_id: int, original_text: str, final_text: str, c
     await save_data_to_gist()
     return True
 
-# --- 6. ПАРСЕР ОТВЕТА LLM ---
+# --- 6. ПАРСЕР ---
 def parse_llm_response(text: str):
-    result = {
-        "category": "off_topic",
-        "topic": "",
-        "answer": text.strip(), # По умолчанию отправляем весь текст
-        "need_clarification": False,
-        "clarification_question": ""
-    }
-    
+    result = {"category": "off_topic", "topic": "", "answer": text.strip(), "need_clarification": False, "clarification_question": ""}
     if not text: return result
-
     try:
-        cat_match = re.search(r'КАТЕГОРИЯ:\s*(.*)', text, re.IGNORECASE)
-        if cat_match: 
-            cat_text = cat_match.group(1).strip().lower()
-            if "library" in cat_text or "библиотек" in cat_text: result["category"] = "library_question"
-            elif "chit" in cat_text or "общен" in cat_text: result["category"] = "chit_chat"
-            elif "human" in cat_text or "человек" in cat_text or "заявк" in cat_text: result["category"] = "need_human"
-            elif "clar" in cat_text or "уточн" in cat_text: result["category"] = "need_clarification"
+        cat_m = re.search(r'КАТЕГОРИЯ:\s*(.*)', text, re.IGNORECASE)
+        if cat_m: 
+            c = cat_m.group(1).strip().lower()
+            if "library" in c or "библиотек" in c: result["category"] = "library_question"
+            elif "chit" in c or "общен" in c: result["category"] = "chit_chat"
+            elif "human" in c or "человек" in c or "заявк" in c: result["category"] = "need_human"
+            elif "clar" in c or "уточн" in c: result["category"] = "need_clarification"
             else: result["category"] = "off_topic"
-
-        topic_match = re.search(r'ТЕМА:\s*(.*)', text, re.IGNORECASE)
-        if topic_match: 
-            topic_text = topic_match.group(1).strip()
-            if topic_text.lower() not in ["", "нет", "пусто", "-"]:
-                result["topic"] = topic_text
-
-        answer_match = re.search(r'ОТВЕТ:\s*(.*)', text, re.IGNORECASE | re.DOTALL)
-        if answer_match:
-            ans_text = answer_match.group(1)
-            ans_text = ans_text.split("УТОЧНЕНИЕ:")[0].strip()
-            result["answer"] = ans_text
-
-        clar_match = re.search(r'УТОЧНЕНИЕ:\s*(.*)', text, re.IGNORECASE)
-        if clar_match:
-            clar_text = clar_match.group(1).strip()
-            if clar_text.lower() not in ["", "нет", "пусто", "-"]:
-                result["need_clarification"] = True
-                result["clarification_question"] = clar_text
-                
-    except Exception as e:
-        print(f"DEBUG: Ошибка парсинга текста: {e}", flush=True)
-
+        top_m = re.search(r'ТЕМА:\s*(.*)', text, re.IGNORECASE)
+        if top_m and top_m.group(1).strip().lower() not in ["", "нет", "пусто", "-"]: result["topic"] = top_m.group(1).strip()
+        ans_m = re.search(r'ОТВЕТ:\s*(.*)', text, re.IGNORECASE | re.DOTALL)
+        if ans_m: result["answer"] = ans_m.group(1).split("УТОЧНЕНИЕ:")[0].strip()
+        clar_m = re.search(r'УТОЧНЕНИЕ:\s*(.*)', text, re.IGNORECASE)
+        if clar_m and clar_m.group(1).strip().lower() not in ["", "нет", "пусто", "-"]:
+            result["need_clarification"] = True
+            result["clarification_question"] = clar_m.group(1).strip()
+    except Exception as e: print(f"DEBUG Парсер: {e}", flush=True)
     return result
 
 # --- 7. ОСНОВНАЯ ЛОГИКА ---
@@ -281,22 +238,39 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     await add_history(user_id, "user", user_text)
     history = await get_history(user_id)
 
+    # Получаем текущие темы, чтобы нейросеть могла использовать их
+    current_topics = list(db_cache.get("popular_queries", {}).keys())
+    topics_instruction = ""
+    if current_topics:
+        topics_str = ", ".join([f'"{t}"' for t in current_topics[:15]])
+        topics_instruction = f"""
+        ВАЖНО: Список уже существующих тем: [{topics_str}].
+        Если текущий вопрос пользователя семантически подходит под одну из этих тем, используй ИМЕННО ЕЁ дословно в поле ТЕМА. 
+        Если существующая тема кажется тебе слишком короткой или непонятной, ты можешь предложить более удачную формулировку.
+        """
+
     sys_prompt = f"""Ты — ИИ-помощник библиотеки. Отвечай на вопросы студентов.
     БАЗА ЗНАНИЙ:
     {KB_TEXT}
 
     ПРАВИЛА КАТЕГОРИЙ:
-    1. "library_question" - вопросы про книги, работу библиотеки.
-    2. "chit_chat" - просто общение ("как дела", "ты можешь писать смайликами"). Отвечай дружелюбно.
-    3. "off_topic" - не по теме (политика, наука). Ответ: "Я консультирую только по библиотеке."
-    4. "need_clarification" - просят забронировать книгу БЕЗ названия/автора. Спроси автора и название.
-    5. "need_human" - просят забронировать С автором/названием.
+    1. "library_question" - вопросы про книги, работу библиотеки (режим работы, выдача, правила).
+    2. "chit_chat" - светская беседа ("как дела?", "ты можешь писать смайликами?", "привет"). Отвечай дружелюбно и вежливо.
+    3. "off_topic" - прямые вопросы не по теме (политика, наука, математика). Ответ строго: "Я консультирую только по вопросам работы библиотеки."
+    4. "need_clarification" - просят забронировать/найти книгу БЕЗ названия/автора. Спроси автора и название.
+    5. "need_human" - просят забронировать/найти книгу С автором/названием (жалобы, сложные заявки).
 
-    ТВОЙ ОТВЕТ ДОЛЖЕН БЫТЬ СТРОГО В ТАКОМ ФОРМАТЕ (без лишнего текста, без markdown):
-    КАТЕГОРИЯ: [вставь категорию]
-    ТЕМА: [краткая суть вопроса (2-4 слова) на русском, ТОЛЬКО для library_question и need_human. Иначе оставь пустым]
-    ОТВЕТ: [твой ответ пользователю]
-    УТОЧНЕНИЕ: [вопрос для уточнения, если нужно. Иначе оставь пустым]
+    ПРАВИЛА ТЕМЫ (topic):
+    - Заполняется ТОЛЬКО для "library_question" и "need_human".
+    - Суть в 2-5 слов (до 35 символов), на РУССКОМ языке.
+    - Сделай тему понятной (например, "Правила выдачи книг", а не просто "Выдача").
+    {topics_instruction}
+
+    ТВОЙ ОТВЕТ ДОЛЖЕН БЫТЬ СТРОГО В ТАКОМ ФОРМАТЕ (без markdown):
+    КАТЕГОРИЯ: [категория]
+    ТЕМА: [суть вопроса, если применимо. Иначе пусто]
+    ОТВЕТ: [ответ]
+    УТОЧНЕНИЕ: [вопрос, если нужно. Иначе пусто]
     """
 
     raw_content = ""
@@ -308,7 +282,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         )
         raw_content = response.choices[0].message.content.strip()
     except Exception as e:
-        print(f"DEBUG: КРИТИЧЕСКАЯ ОШИБКА API GROQ: {e}", flush=True)
+        print(f"🚨 DEBUG: КРИТИЧЕСКАЯ ОШИБКА API GROQ: {repr(e)}", flush=True)
 
     timer_task.cancel()
     try: await status_msg.delete()
@@ -322,19 +296,18 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     result = parse_llm_response(raw_content)
     print(f"DEBUG: Сырой ответ LLM:\n{raw_content}\n-------------------", flush=True)
 
-    category = result["category"]
-    topic = result["topic"]
-    answer = result["answer"]
-    need_clarification = result["need_clarification"]
-    clarification_question = result["clarification_question"]
+    category, topic = result["category"], result["topic"]
+    answer, need_clar = result["answer"], result["need_clarification"]
+    clar_q = result["clarification_question"]
 
     await add_history(user_id, "assistant", answer)
 
-    if category in ["library_question", "need_human"] and topic:
+    # Обновляем топ ТОЛЬКО для библиотечных вопросов
+    if category in ["library_question", "need_human"] and topic: 
         update_popular_queries(topic)
 
-    if need_clarification:
-        await message.answer(answer + "\n\n" + clarification_question)
+    if need_clar:
+        await message.answer(answer + "\n\n" + clar_q)
         await state.update_data(original_request=user_text, case_id=case_id)
         await state.set_state(BotStates.waiting_clarification)
         return 
@@ -343,42 +316,32 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         await message.answer(answer + "\n\n👨‍💻 Я передал ваш вопрос библиотекарю.")
         await send_to_librarian(user_id, user_text, user_text, case_id)
     else:
+        # Для library_question, chit_chat и off_topic
         await message.answer(answer)
 
     await send_followup(message.chat.id)
 
-# --- 8. ХЭНДЛЕРЫ КОМАНД ---
+# --- 8. ХЭНДЛЕРЫ ---
 @dp.message(Command("reset"))
 async def cmd_reset(message: types.Message, state: FSMContext):
-    await clear_history(message.from_user.id)
-    await state.clear()
-    await message.answer("🧹 История диалога очищена.")
-    await send_followup(message.chat.id)
+    await clear_history(message.from_user.id); await state.clear()
+    await message.answer("🧹 История диалога очищена."); await send_followup(message.chat.id)
 
 @dp.message(Command("clearall"))
 async def cmd_clearall(message: types.Message, state: FSMContext):
     global db_cache
-    db_cache = get_default_cache()
-    await save_data_to_gist()
-    await state.clear()
-    await message.answer("🔥 **ПОЛНАЯ ОЧИСТКА!** \nВсе роли, топы и истории удалены. Напиши /start.")
+    db_cache = get_default_cache(); await save_data_to_gist(); await state.clear()
+    await message.answer("🔥 **ПОЛНАЯ ОЧИСТКА!** \nВсе данные удалены. Напиши /start.")
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
-    if await is_user_blocked(user_id):
-        await message.answer("⛔ Вы были заблокированы.")
-        return
+    if await is_user_blocked(user_id): await message.answer("⛔ Вы были заблокированы."); return
     role = await get_user_role(user_id)
-    if role == 'librarian':
-        await message.answer("Вы авторизованы как Библиотекарь. (Выйти: /logout)")
-        await state.clear()
-        return
+    if role == 'librarian': await message.answer("Вы авторизованы как Библиотекарь. (Выйти: /logout)"); await state.clear(); return
     elif role == 'user':
-        await message.answer("Вы вошли как Пользователь. Задайте вопрос! (Сбросить: /reset)")
-        await state.set_state(BotStates.user_chat)
-        await send_followup(message.chat.id)
-        return
+        await message.answer("Вы вошли как Пользователь. Задайте вопрос!")
+        await state.set_state(BotStates.user_chat); await send_followup(message.chat.id); return
 
     await state.clear()
     builder = InlineKeyboardBuilder()
@@ -389,20 +352,15 @@ async def cmd_start(message: types.Message, state: FSMContext):
 
 @dp.message(Command("logout"))
 async def cmd_logout(message: types.Message, state: FSMContext):
-    await set_user_role(message.from_user.id, None)
-    await state.clear()
+    await set_user_role(message.from_user.id, None); await state.clear()
     await message.answer("🚪 Вы вышли из аккаунта. Нажмите /start.")
 
-# --- 9. ХЭНДЛЕРЫ КНОПОК ---
 @dp.callback_query(BotStates.choosing_role, F.data == "role_user")
 async def process_user_role(callback: types.CallbackQuery, state: FSMContext):
-    await callback.answer()
-    await set_user_role(callback.from_user.id, 'user')
-    await clear_history(callback.from_user.id)
+    await callback.answer(); await set_user_role(callback.from_user.id, 'user'); await clear_history(callback.from_user.id)
     try: await callback.message.edit_text("Вы вошли как Пользователь!")
     except Exception: await callback.message.answer("Вы вошли как Пользователь!")
-    await state.set_state(BotStates.user_chat)
-    await send_followup(callback.message.chat.id)
+    await state.set_state(BotStates.user_chat); await send_followup(callback.message.chat.id)
 
 @dp.callback_query(BotStates.choosing_role, F.data == "role_librarian")
 async def process_librarian_role(callback: types.CallbackQuery, state: FSMContext):
@@ -415,120 +373,88 @@ async def process_librarian_role(callback: types.CallbackQuery, state: FSMContex
 async def check_password(message: types.Message, state: FSMContext):
     if message.text == LIBRARIAN_PASS:
         await set_user_role(message.from_user.id, 'librarian')
-        await message.answer("✅ Авторизация успешна. Ждите вопросы.")
-        await state.clear()
-    else:
-        await message.answer("❌ Неверный пароль.")
+        await message.answer("✅ Авторизация успешна. Ждите вопросы."); await state.clear()
+    else: await message.answer("❌ Неверный пароль.")
 
 @dp.callback_query(F.data == "show_popular")
 async def show_popular_queries(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
     pq = db_cache.get("popular_queries", {})
-    if not pq:
-        await callback.message.answer("Пока нет популярных запросов. Задайте свой вопрос!")
-        return
+    if not pq: await callback.message.answer("Пока нет популярных запросов. Задайте свой вопрос!"); return
 
     top_queries = sorted(pq.items(), key=lambda x: x[1], reverse=True)[:5]
     user_popular_cache[callback.from_user.id] = [q[0] for q in top_queries]
 
     builder = InlineKeyboardBuilder()
     for i, (query, count) in enumerate(top_queries):
-        btn_text = query
-        if len(btn_text) > 35: btn_text = btn_text[:32] + "..."
+        btn_text = query[:32] + "..." if len(query) > 35 else query
         builder.button(text=f"{btn_text} ({count})", callback_data=f"pop_{i}")
-    
     builder.adjust(1)
     await callback.message.answer("🔥 **Самые частые вопросы:**", reply_markup=builder.as_markup())
 
 @dp.callback_query(F.data.startswith("pop_"))
 async def process_popular_click(callback: types.CallbackQuery, state: FSMContext):
-    await callback.answer()
-    user_id = callback.from_user.id
-    idx = int(callback.data.split("_")[1])
+    await callback.answer(); user_id = callback.from_user.id; idx = int(callback.data.split("_")[1])
     query_list = user_popular_cache.get(user_id, [])
     if idx < len(query_list):
-        selected_query = query_list[idx]
-        await callback.message.answer(f"Ваш запрос: {selected_query}")
-        await process_user_query(callback.message, selected_query, state)
-    else:
-        await callback.message.answer("❌ Список устарел. Нажмите кнопку еще раз.")
+        await callback.message.answer(f"Ваш запрос: {query_list[idx]}")
+        await process_user_query(callback.message, query_list[idx], state)
+    else: await callback.message.answer("❌ Список устарел. Нажмите кнопку еще раз.")
 
-# --- 10. ГЛАВНЫЙ ОБРАБОТЧИК ТЕКСТА ---
 @dp.message(F.text)
 async def global_text_handler(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
-    
-    # 1. Если пишет библиотекарь
     role = await get_user_role(user_id)
+    
+    # Библиотекарь
     if role == 'librarian':
-        if not message.reply_to_message:
-            await message.answer("⚠️ Чтобы ответить, зажмите сообщение с вопросом и выберите 'Ответ' (Reply).")
-            return
+        if not message.reply_to_message: await message.answer("⚠️ Чтобы ответить, зажмите сообщение с вопросом и выберите 'Ответ' (Reply)."); return
         key = f"{user_id}:{message.reply_to_message.message_id}"
-        target_user_id = db_cache.get("escalations", {}).get(key)
-        if target_user_id:
+        target_id = db_cache.get("escalations", {}).get(key)
+        if target_id:
             try:
-                await bot.send_message(chat_id=target_user_id, text=f"👨‍💻 Ответ библиотекаря:\n\n{message.text}")
-                await send_followup(target_user_id)
-                await message.answer("✅ Отправлено студенту!")
+                await bot.send_message(target_id, f"👨‍💻 Ответ библиотекаря:\n\n{message.text}")
+                await send_followup(target_id); await message.answer("✅ Отправлено студенту!")
                 if key in db_cache["escalations"]: del db_cache["escalations"][key]
             except Exception as e: await message.answer(f"❌ Ошибка отправки: {e}")
-        else: 
-            await message.answer("❌ Связь с вопросом потеряна.")
+        else: await message.answer("❌ Связь с вопросом потеряна.")
         return
         
-    # 2. Блокировка и цензура
-    if await is_user_blocked(user_id):
-        await message.answer("⛔ Вы были заблокированы за нарушение правил общения.")
-        return
-
+    # Блокировка и цензура
+    if await is_user_blocked(user_id): await message.answer("⛔ Вы были заблокированы за нарушение правил общения."); return
     if PROFANITY_REGEX.search(message.text):
         warnings = await add_warning(user_id)
-        if warnings >= 3:
-            await block_user(user_id)
-            await message.answer("🚫 **Вы заблокированы навсегда.** Причина: нецензурная лексика (3/3).")
-        else:
-            await message.answer(f"⚠️ **Предупреждение {warnings}/3.** Пожалуйста, не используйте нецензурную лексику.")
-            await send_followup(message.chat.id)
+        if warnings >= 3: await block_user(user_id); await message.answer("🚫 **Вы заблокированы навсегда.** Причина: нецензурная лексика.")
+        else: await message.answer(f"⚠️ **Предупреждение {warnings}/3.** Нецензурная лексика запрещена."); await send_followup(message.chat.id)
         return 
 
-    # 3. Ожидание уточнения
+    # Уточнение
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
         data = await state.get_data()
-        original_request = data.get("original_request", "")
-        case_id = data.get("case_id", str(uuid.uuid4())[:8])
         await message.answer("✅ Спасибо! Передаю ваш запрос библиотекарю с уточнениями.")
-        await send_to_librarian(user_id, original_request, message.text, case_id)
-        await state.set_state(BotStates.user_chat)
-        await send_followup(message.chat.id)
+        await send_to_librarian(user_id, data.get("original_request", ""), message.text, data.get("case_id", ""))
+        await state.set_state(BotStates.user_chat); await send_followup(message.chat.id)
         return
 
-    # 4. Обычный вопрос
+    # Обычный запрос
     await process_user_query(message, message.text, state)
 
-# --- 11. ВЕБ-СЕРВЕР ДЛЯ RENDER ---
-async def handle_ping(request): 
-    return web.Response(text="Bot is running!")
-
+# --- 9. RENDER ---
+async def handle_ping(request): return web.Response(text="Bot is running!")
 async def start_web_server():
-    app = web.Application()
-    app.router.add_get('/', handle_ping)
-    runner = web.AppRunner(app)
-    await runner.setup()
+    app = web.Application(); app.router.add_get('/', handle_ping)
+    runner = web.AppRunner(app); await runner.setup()
     port = int(os.environ.get("PORT", 10000))
-    site = web.TCPSite(runner, '0.0.0.0', port)
-    await site.start()
+    site = web.TCPSite(runner, '0.0.0.0', port); await site.start()
     print(f"--> Веб-сервер запущен на порту {port}", flush=True)
 
 async def main():
     logging.basicConfig(level=logging.INFO)
     print("=== БОТ ЗАПУЩЕН ===", flush=True)
     await load_data_from_gist()
-    asyncio.create_task(auto_save_loop())
-    asyncio.create_task(keep_alive_loop())
-    await start_web_server()
-    await dp.start_polling(bot)
+    asyncio.create_task(auto_save_loop()); asyncio.create_task(keep_alive_loop())
+    await start_web_server(); await dp.start_polling(bot)
 
 if __name__ == "__main__":
     asyncio.run(main())
