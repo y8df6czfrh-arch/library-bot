@@ -29,7 +29,7 @@ dp = Dispatcher(storage=MemoryStorage())
 client = AsyncOpenAI(
     base_url=getenv("LLM_BASE_URL"),
     api_key=getenv("LLM_API_KEY"),
-    timeout=20.0 
+    timeout=30.0 
 )
 
 LIBRARIAN_PASS = getenv("LIBRARIAN_PASSWORD", "admin123")
@@ -210,18 +210,56 @@ async def send_to_librarian(user_id: int, original_text: str, final_text: str, c
     await save_data_to_gist()
     return True
 
-# --- Улучшенное извлечение JSON ---
-def extract_json(text: str):
-    if not text: return None
-    try: return json.loads(text)
-    except: pass
+# --- ТЕКСТОВЫЙ ПАРСЕР (Вместо JSON) ---
+def parse_llm_response(text: str):
+    result = {
+        "category": "off_topic",
+        "topic": "",
+        "answer": text.strip(), # По умолчанию отправляем весь текст, если не распарсим
+        "need_clarification": False,
+        "clarification_question": ""
+    }
     
-    # Ищем все от { до }
-    matches = re.findall(r'\{.*?\}', text, re.DOTALL)
-    for match in matches:
-        try: return json.loads(match)
-        except: continue
-    return None
+    if not text: return result
+
+    try:
+        # Ищем категорию
+        cat_match = re.search(r'КАТЕГОРИЯ:\s*(.*)', text, re.IGNORECASE)
+        if cat_match: 
+            cat_text = cat_match.group(1).strip().lower()
+            if "library" in cat_text or "библиотек" in cat_text: result["category"] = "library_question"
+            elif "chit" in cat_text or "свет" in cat_text or "общен" in cat_text: result["category"] = "chit_chat"
+            elif "human" in cat_text or "человек" in cat_text or "заявк" in cat_text: result["category"] = "need_human"
+            elif "clar" in cat_text or "уточн" in cat_text: result["category"] = "need_clarification"
+            else: result["category"] = "off_topic"
+
+        # Ищем тему
+        topic_match = re.search(r'ТЕМА:\s*(.*)', text, re.IGNORECASE)
+        if topic_match: 
+            topic_text = topic_match.group(1).strip()
+            if topic_text.lower() not in ["", "нет", "пусто", "-"]:
+                result["topic"] = topic_text
+
+        # Ищем ответ
+        answer_match = re.search(r'ОТВЕТ:\s*(.*)', text, re.IGNORECASE | re.DOTALL)
+        if answer_match:
+            ans_text = answer_match.group(1)
+            # Отрезаем все, что идет после УТОЧНЕНИЕ (если есть)
+            ans_text = ans_text.split("УТОЧНЕНИЕ:")[0].strip()
+            result["answer"] = ans_text
+
+        # Ищем уточнение
+        clar_match = re.search(r'УТОЧНЕНИЕ:\s*(.*)', text, re.IGNORECASE)
+        if clar_match:
+            clar_text = clar_match.group(1).strip()
+            if clar_text.lower() not in ["", "нет", "пусто", "-"]:
+                result["need_clarification"] = True
+                result["clarification_question"] = clar_text
+                
+    except Exception as e:
+        print(f"DEBUG: Ошибка парсинга текста: {e}", flush=True)
+
+    return result
 
 # --- Основная логика ---
 async def process_user_query(message: types.Message, user_text: str, state: FSMContext):
@@ -234,79 +272,54 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     await add_history(user_id, "user", user_text)
     history = await get_history(user_id)
 
-    # УПРОЩЕННЫЙ ПРОМПТ
     sys_prompt = f"""Ты — ИИ-помощник библиотеки. Отвечай на вопросы студентов.
     БАЗА ЗНАНИЙ:
     {KB_TEXT}
 
-    КАТЕГОРИИ (выбери ровно одну):
-    - "library_question" (вопросы про книги, работу библиотеки)
-    - "chit_chat" (приветствия, "как дела", просьбы писать смайликами)
-    - "off_topic" (политика, наука, все что не про библиотеку)
-    - "need_human" (жалобы, просьбы забронировать книгу с автором и названием)
-    - "need_clarification" (просьбы забронировать БЕЗ автора/названия)
-
     ПРАВИЛА:
-    - "off_topic": ответь "Я консультирую только по библиотеке."
-    - "chit_chat": дружелюбный ответ.
-    - "library_question" / "need_human": ответ по базе знаний.
-    - "need_clarification": спроси автора и название.
-    - topic (тема) заполняется ТОЛЬКО для library_question и need_human. 2-4 слова, на русском.
-    - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕН МАТ.
+    1. Если вопрос про книги/библиотеку — категория "library_question".
+    2. Если просто общение ("как дела", "ты можешь писать смайликами") — категория "chit_chat". Отвечай дружелюбно.
+    3. Если вопрос не по теме (политика, наука) — категория "off_topic". Ответ: "Я консультирую только по библиотеке."
+    4. Если просят забронировать книгу БЕЗ названия/автора — категория "need_clarification". Спроси автора и название.
+    5. Если просят забронировать С автором/названием — категория "need_human".
+    6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕН МАТ.
 
-    Ответь СТРОГО в формате JSON, без текста до или после:
-    {{
-      "category": "категория",
-      "topic": "тема",
-      "answer": "ответ",
-      "need_clarification": false,
-      "clarification_question": ""
-    }}"""
+    ТВОЙ ОТВЕТ ДОЛЖЕН БЫТЬ СТРОГО В ТАКОМ ФОРМАТЕ (без markdown, без лишнего текста):
+    КАТЕГОРИЯ: [вставь категорию]
+    ТЕМА: [краткая суть вопроса (2-4 слова) на русском, ТОЛЬКО для library_question и need_human. Иначе оставь пустым]
+    ОТВЕТ: [твой ответ пользователю]
+    УТОЧНЕНИЕ: [вопрос для уточнения, если нужно. Иначе оставь пустым]
+    """
 
-    result = None
     raw_content = ""
     try:
-        # Пытаемся включить нативный JSON-режим (некоторые модели OpenRouter его поддерживают)
         response = await client.chat.completions.create(
             model=getenv("LLM_MODEL"),
             messages=[{"role": "system", "content": sys_prompt}] + history,
-            response_format={ "type": "json_object" },
-            temperature=0.3
+            temperature=0.4 # Чуть выше, чтобы не зацикливалась на формате
         )
         raw_content = response.choices[0].message.content.strip()
-        result = extract_json(raw_content)
-        
     except Exception as e:
-        print(f"DEBUG: Ошибка с JSON-режимом: {e}. Пробуем обычный текст.", flush=True)
-        # Если JSON-режим не поддерживается, делаем обычный запрос
-        try:
-            response = await client.chat.completions.create(
-                model=getenv("LLM_MODEL"),
-                messages=[{"role": "system", "content": sys_prompt}] + history,
-                temperature=0.3
-            )
-            raw_content = response.choices[0].message.content.strip()
-            result = extract_json(raw_content)
-        except Exception as ex:
-            print(f"DEBUG: КРИТИЧЕСКАЯ ОШИБКА API: {ex}", flush=True)
+        print(f"DEBUG: КРИТИЧЕСКАЯ ОШИБКА API: {e}", flush=True)
 
     timer_task.cancel()
     try: await status_msg.delete()
     except Exception: pass
 
-    if not result:
-        print(f"DEBUG: НЕ УДАЛОСЬ РАСПАРСИТЬ JSON. Сырой ответ: {raw_content}", flush=True)
-        # Если совсем все плохо, выводим сырой текст (если он есть) или фоллбэк
-        fallback_text = raw_content if raw_content else "Извините, я не совсем понял вопрос. Попробуйте переформулировать."
-        await message.answer(fallback_text)
+    if not raw_content:
+        await message.answer("Извините, нейросеть временно недоступна. Попробуйте позже.")
         await send_followup(message.chat.id)
         return
 
-    category = result.get("category", "off_topic")
-    topic = result.get("topic", "")
-    answer = result.get("answer", "Извините, я не смог найти ответ.")
-    need_clarification = result.get("need_clarification", False)
-    clarification_question = result.get("clarification_question", "")
+    # Парсим ответ
+    result = parse_llm_response(raw_content)
+    print(f"DEBUG: Сырой ответ LLM:\n{raw_content}\n-------------------", flush=True)
+
+    category = result["category"]
+    topic = result["topic"]
+    answer = result["answer"]
+    need_clarification = result["need_clarification"]
+    clarification_question = result["clarification_question"]
 
     await add_history(user_id, "assistant", answer)
 
