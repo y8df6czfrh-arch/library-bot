@@ -39,11 +39,12 @@ RENDER_URL = getenv("RENDER_EXTERNAL_URL")
 
 db_cache = {}
 db_dirty = False 
-db_is_loaded = False # <--- ЗАЩИТА: Флаг успешной загрузки
+db_is_loaded = False 
 user_popular_cache = {} 
 
 PROFANITY_REGEX = re.compile(r'(?i)(ху[йяе]|пизд|бля[дт]|еб[аеу]|залуп|мудак|мудил|пидор|шлюх|дроч|гандон|сучар|сукин|манда|вагин|жоп[аыу]|г[ао]вн|срак)')
 
+# База знаний
 try:
     with open("kb.json", "r", encoding="utf-8") as f:
         KNOWLEDGE_BASE = json.load(f)
@@ -58,6 +59,7 @@ class BotStates(StatesGroup):
     user_chat = State()
     librarian_chat = State()
 
+# --- Системный промпт (Ужесточен по теме) ---
 SYSTEM_PROMPT = f"""Ты — ИИ-помощник библиотеки университета. 
 Твоя задача — отвечать на вопросы студентов, используя ТОЛЬКО предоставленную базу знаний.
 
@@ -77,16 +79,19 @@ SYSTEM_PROMPT = f"""Ты — ИИ-помощник библиотеки унив
 КЛАССИФИКАЦИЯ И ТЕМА:
 Определи категорию: "вопрос по базе знаний", "заявка", "жалоба", "непонятно/вне темы".
 Определи, НУЖЕН ЛИ ЧЕЛОВЕК (F4): true, если это жалоба, заявка, или нет ответа в базе.
-ОПРЕДЕЛИ ТЕМУ (topic): Сформулируй суть запроса в виде краткого, обобщенного, канонического вопроса (до 40 символов, с большой буквы, без знаков препинания в конце).
+ОПРЕДЕЛИ ТЕМУ (topic): Сформулируй суть запроса в виде ОЧЕНЬ КОРОТКОГО словосочетания (2-4 слова, строго до 25 символов, с большой буквы, без знаков препинания в конце). 
+Примеры: "Время работы", "Запись в библиотеку", "Продление книг", "Поиск литературы".
+Если вопрос не относится к библиотеке (не по теме), оставь поле topic пустым.
 
 Твой ответ должен быть строго в формате JSON:
 {{
   "category": "название категории",
-  "topic": "краткий канонический вопрос",
+  "topic": "краткая тема (или пустая строка)",
   "answer": "текст ответа пользователю",
   "need_human": true/false
 }}"""
 
+# --- Базовые функции ---
 def get_default_cache():
     return {
         "users": {}, "histories": {}, "escalations": {},
@@ -109,30 +114,28 @@ async def load_data_from_gist():
             async with session.get(url, headers=headers) as response:
                 if response.status == 200:
                     data = await response.json()
-                    
                     if GIST_FILENAME not in data["files"]:
                         print(f"--> КРИТИЧЕСКАЯ ОШИБКА: В Gist нет файла '{GIST_FILENAME}'.", flush=True)
                         db_cache = get_default_cache()
-                        db_is_loaded = False # Запрещаем сохранение
+                        db_is_loaded = False
                         return
-
-                    content_str = data["files"][GIST_FILENAME].get("content", "")
                     
+                    content_str = data["files"][GIST_FILENAME].get("content", "")
                     if not content_str or content_str.strip() == "{}":
                         print("--> Gist пуст. Создаем базовую структуру.", flush=True)
                         db_cache = get_default_cache()
-                        db_is_loaded = True # Тут можно сохранять, так как файл реально пустой
+                        db_is_loaded = True 
                     else:
                         try:
                             db_cache = json.loads(content_str)
                             print("--> Данные успешно загружены из Gist.", flush=True)
                             db_is_loaded = True
                         except json.JSONDecodeError:
-                            print("--> ОШИБКА: JSON в Gist поврежден. Не сохраняем, чтобы не затереть!", flush=True)
+                            print("--> ОШИБКА: JSON в Gist поврежден.", flush=True)
                             db_cache = get_default_cache()
                             db_is_loaded = False
                 else:
-                    print(f"--> Ошибка загрузки Gist. Статус: {response.status} (Проверь токен!)", flush=True)
+                    print(f"--> Ошибка загрузки Gist. Статус: {response.status}", flush=True)
                     db_cache = get_default_cache()
                     db_is_loaded = False
     except Exception as e:
@@ -145,13 +148,8 @@ async def load_data_from_gist():
 
 async def save_data_to_gist():
     global db_dirty
-    # ЗАЩИТА: Если данные не были загружены при старте, НЕ СОХРАНЯЕМ их (чтобы не затереть базу)
-    if not db_is_loaded:
-        print("--> ПОПЫТКА СОХРАНЕНИЯ ОТМЕНЕНА: База не была загружена.", flush=True)
-        return
-        
-    if not GITHUB_TOKEN or not GIST_ID:
-        return
+    if not db_is_loaded: return
+    if not GITHUB_TOKEN or not GIST_ID: return
         
     url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
@@ -180,8 +178,7 @@ async def keep_alive_loop():
         await asyncio.sleep(600)
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(RENDER_URL) as resp:
-                    print(f"--> Keep-alive ping: {resp.status}", flush=True)
+                async with session.get(RENDER_URL) as resp: pass
         except Exception: pass
 
 # --- Обертки ---
@@ -224,15 +221,26 @@ async def block_user(user_id: int):
         mark_dirty()
 
 def update_popular_queries(topic: str):
-    if not topic or len(topic) < 3: return
+    # Фильтрация мусора: отбрасываем пустые и слишком длинные строки
+    if not topic or len(topic) < 3 or len(topic) > 30: return
+    
     topic = topic.strip().capitalize()
     pq = db_cache.setdefault("popular_queries", {})
     pq[topic] = pq.get(topic, 0) + 1
+    
     if len(pq) > 100:
         sorted_pq = sorted(pq.items(), key=lambda x: x[1], reverse=True)[:100]
         db_cache["popular_queries"] = dict(sorted_pq)
     mark_dirty()
 
+# --- Вспомогательная функция для отправки кнопки ---
+async def send_followup(chat_id: int):
+    """Отправляет сообщение 'Задайте вопрос' с кнопкой популярных запросов."""
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🔥 Популярные вопросы", callback_data="show_popular")
+    await bot.send_message(chat_id, "Задайте ваш вопрос!", reply_markup=builder.as_markup())
+
+# --- Таймер ---
 async def run_live_timer(status_message: types.Message):
     seconds = 0
     try:
@@ -243,6 +251,7 @@ async def run_live_timer(status_message: types.Message):
             except Exception: pass
     except asyncio.CancelledError: pass
 
+# --- Основная логика нейросети ---
 async def process_user_query(message: types.Message, user_text: str, state: FSMContext):
     user_id = message.from_user.id
     case_id = str(uuid.uuid4())[:8]
@@ -277,6 +286,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
         await add_history(user_id, "assistant", answer)
 
+        # Сохраняем в топ ТОЛЬКО если это вопрос по базе знаний и тема не пустая
         if category == "вопрос по базе знаний" and topic:
             update_popular_queries(topic)
 
@@ -310,12 +320,16 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         except Exception: pass
         logging.error(f"Ошибка LLM: {e}")
         await message.answer("Извините, произошла ошибка.")
+        
+    # Всегда в конце просим задать новый вопрос
+    await send_followup(message.chat.id)
 
 # --- Хэндлеры ---
 @dp.message(Command("reset"))
 async def cmd_reset(message: types.Message):
     await clear_history(message.from_user.id)
     await message.answer("🧹 История диалога очищена.")
+    await send_followup(message.chat.id)
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
@@ -331,9 +345,8 @@ async def cmd_start(message: types.Message, state: FSMContext):
         await state.set_state(BotStates.librarian_chat)
         return
     elif role == 'user':
-        builder = InlineKeyboardBuilder()
-        builder.button(text="🔥 Популярные вопросы", callback_data="show_popular")
-        await message.answer("Вы вошли как Пользователь. Задайте вопрос! (Сбросить: /reset)", reply_markup=builder.as_markup())
+        await message.answer("Вы вошли как Пользователь. Задайте вопрос! (Сбросить: /reset)")
+        await send_followup(message.chat.id)
         await state.set_state(BotStates.user_chat)
         return
 
@@ -356,11 +369,10 @@ async def process_user_role(callback: types.CallbackQuery, state: FSMContext):
     await set_user_role(callback.from_user.id, 'user')
     await clear_history(callback.from_user.id)
     
-    builder = InlineKeyboardBuilder()
-    builder.button(text="🔥 Популярные вопросы", callback_data="show_popular")
+    try: await callback.message.edit_text("Вы вошли как Пользователь!")
+    except Exception: await callback.message.answer("Вы вошли как Пользователь!")
     
-    try: await callback.message.edit_text("Вы вошли как Пользователь. Задайте ваш вопрос!", reply_markup=builder.as_markup())
-    except Exception: await callback.message.answer("Вы вошли как Пользователь. Задайте ваш вопрос!", reply_markup=builder.as_markup())
+    await send_followup(callback.message.chat.id)
     await state.set_state(BotStates.user_chat)
 
 @dp.callback_query(BotStates.choosing_role, F.data == "role_librarian")
@@ -429,6 +441,7 @@ async def handle_user_message(message: types.Message, state: FSMContext):
             await message.answer("🚫 **Вы заблокированы навсегда.** Причина: нецензурная лексика (3/3).")
         else:
             await message.answer(f"⚠️ **Предупреждение {warnings}/3.** Пожалуйста, не используйте нецензурную лексику.")
+            await send_followup(message.chat.id) # Просим задать вопрос после предупреждения
         return 
 
     await process_user_query(message, user_text, state)
@@ -447,6 +460,9 @@ async def handle_librarian_reply(message: types.Message, state: FSMContext):
     if user_id:
         try:
             await bot.send_message(chat_id=user_id, text=f"👨‍💻 **Ответ библиотекаря:**\n\n{message.text}", parse_mode="Markdown")
+            # После ответа библиотекаря тоже просим задать вопрос
+            await send_followup(user_id)
+            
             await message.answer("✅ Отправлено студенту!")
             if key in db_cache["escalations"]:
                 del db_cache["escalations"][key]
