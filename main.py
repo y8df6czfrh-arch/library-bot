@@ -5,7 +5,7 @@ import uuid
 import os
 import time
 import re
-import difflib # Для умного объединения тем
+import difflib
 from os import getenv
 from dotenv import load_dotenv
 
@@ -57,7 +57,6 @@ class BotStates(StatesGroup):
     choosing_role = State()
     waiting_password = State()
     user_chat = State()
-    librarian_chat = State()
     waiting_clarification = State()
 
 # --- Базовые функции ---
@@ -186,11 +185,10 @@ def update_popular_queries(topic: str):
     topic = topic.strip().capitalize()
     pq = db_cache.setdefault("popular_queries", {})
     
-    # УМНОЕ ОБЪЕДИНЕНИЕ ТЕМ
     existing_topics = list(pq.keys())
     matches = difflib.get_close_matches(topic, existing_topics, n=1, cutoff=0.6)
     if matches:
-        topic = matches[0] # Если есть похожая, используем её
+        topic = matches[0]
         
     pq[topic] = pq.get(topic, 0) + 1
     print(f"DEBUG: Тема '{topic}' сохранена. Всего голосов: {pq[topic]}", flush=True)
@@ -206,8 +204,7 @@ async def send_followup(chat_id: int):
         builder = InlineKeyboardBuilder()
         builder.button(text="🔥 Популярные вопросы", callback_data="show_popular")
         await bot.send_message(chat_id, "Задайте ваш вопрос!", reply_markup=builder.as_markup())
-    except Exception as e:
-        pass
+    except Exception: pass
 
 async def run_live_timer(status_message: types.Message):
     seconds = 0
@@ -240,7 +237,7 @@ async def send_to_librarian(user_id: int, category: str, original_text: str, fin
             await bot.send_message(user_id, "⚠️ Не удалось передать запрос библиотекарю.")
             return False
             
-    await save_data_to_gist() # Мгновенно сохраняем
+    await save_data_to_gist()
     return True
 
 # --- Основная логика ---
@@ -284,7 +281,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     - В clarification_question напиши: "Пожалуйста, напишите автора и точное название книги.".
     В остальных случаях: need_clarification = false.
 
-    Ответ строго в JSON:
+    Ответ строго в JSON без каких-либо markdown-тегов (без ```json):
     {{
       "category": "название категории",
       "topic": "тема (или пустая строка)",
@@ -299,7 +296,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         response = await client.chat.completions.create(
             model=getenv("LLM_MODEL"),
             messages=messages_for_llm,
-            response_format={ "type": "json_object" },
+            # Убрали response_format, так как некоторые бесплатные модели его не поддерживают и падают
             temperature=0.2
         )
         
@@ -307,7 +304,26 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         try: await status_msg.delete()
         except Exception: pass
 
-        result = json.loads(response.choices[0].message.content)
+        # ИЗВЛЕКАЕМ И ОЧИЩАЕМ ТЕКСТ
+        raw_content = response.choices[0].message.content.strip() if response.choices else ""
+        
+        # Очистка от markdown-тегов, если нейросеть их добавила
+        if raw_content.startswith("```json"):
+            raw_content = raw_content[7:]
+        if raw_content.startswith("```"):
+            raw_content = raw_content[3:]
+        if raw_content.endswith("```"):
+            raw_content = raw_content[:-3]
+        raw_content = raw_content.strip()
+
+        try:
+            result = json.loads(raw_content)
+        except json.JSONDecodeError:
+            logging.error(f"Нейросеть вернула кривой JSON: {raw_content}")
+            await message.answer("Извините, нейросеть запуталась в ответе. Попробуйте спросить по-другому.")
+            await send_followup(message.chat.id)
+            return
+
         category = result.get("category", "непонятно/вне темы")
         topic = result.get("topic", "")
         answer = result.get("answer", "Извините, я не смог найти ответ.")
@@ -344,23 +360,17 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         timer_task.cancel()
         try: await status_msg.delete()
         except Exception: pass
-        logging.error(f"Ошибка LLM: {e}")
+        # ПИШЕМ ОШИБКУ В ЛОГИ, ЧТОБЫ ВИДЕТЬ ПРИЧИНУ
+        logging.error(f"КРИТИЧЕСКАЯ ОШИБКА LLM: {e}", exc_info=True)
         await message.answer("Извините, произошла ошибка при обработке.")
         await send_followup(message.chat.id)
 
 # --- Глобальный перехватчик ошибок ---
 @dp.errors()
 async def error_handler(event: types.ErrorEvent):
-    logging.error(f"Глобальная ошибка: {event.exception}")
-    try:
-        if event.update.message:
-            await event.update.message.answer("⚠️ Произошла внутренняя ошибка.")
-        elif event.update.callback_query:
-            await event.update.callback_query.answer("⚠️ Ошибка.")
-    except Exception:
-        pass
+    logging.error(f"Глобальная ошибка: {event.exception}", exc_info=True)
 
-# --- Хэндлеры Команд ---
+# --- Хэндлеры ---
 @dp.message(Command("reset"))
 async def cmd_reset(message: types.Message, state: FSMContext):
     await clear_history(message.from_user.id)
@@ -396,12 +406,12 @@ async def cmd_start(message: types.Message, state: FSMContext):
     role = await get_user_role(user_id)
     if role == 'librarian':
         await message.answer("Вы авторизованы как Библиотекарь. (Выйти: /logout)")
-        await state.set_state(BotStates.librarian_chat)
+        await state.clear()
         return
     elif role == 'user':
         await message.answer("Вы вошли как Пользователь. Задайте вопрос! (Сбросить: /reset)")
-        await send_followup(message.chat.id)
         await state.set_state(BotStates.user_chat)
+        await send_followup(message.chat.id)
         return
 
     await state.clear()
@@ -417,7 +427,6 @@ async def cmd_logout(message: types.Message, state: FSMContext):
     await state.clear()
     await message.answer("🚪 Вы вышли из аккаунта. Нажмите /start.")
 
-# --- Хэндлеры Кнопок ---
 @dp.callback_query(BotStates.choosing_role, F.data == "role_user")
 async def process_user_role(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
@@ -425,8 +434,8 @@ async def process_user_role(callback: types.CallbackQuery, state: FSMContext):
     await clear_history(callback.from_user.id)
     try: await callback.message.edit_text("Вы вошли как Пользователь!")
     except Exception: await callback.message.answer("Вы вошли как Пользователь!")
-    await send_followup(callback.message.chat.id)
     await state.set_state(BotStates.user_chat)
+    await send_followup(callback.message.chat.id)
 
 @dp.callback_query(BotStates.choosing_role, F.data == "role_librarian")
 async def process_librarian_role(callback: types.CallbackQuery, state: FSMContext):
@@ -434,6 +443,15 @@ async def process_librarian_role(callback: types.CallbackQuery, state: FSMContex
     try: await callback.message.edit_text("Введите пароль библиотекаря:")
     except Exception: await callback.message.answer("Введите пароль библиотекаря:")
     await state.set_state(BotStates.waiting_password)
+
+@dp.message(BotStates.waiting_password)
+async def check_password(message: types.Message, state: FSMContext):
+    if message.text == LIBRARIAN_PASS:
+        await set_user_role(message.from_user.id, 'librarian')
+        await message.answer("✅ Авторизация успешна. Ждите вопросы.")
+        await state.clear()
+    else:
+        await message.answer("❌ Неверный пароль.")
 
 @dp.callback_query(F.data == "show_popular")
 async def show_popular_queries(callback: types.CallbackQuery, state: FSMContext):
@@ -469,20 +487,11 @@ async def process_popular_click(callback: types.CallbackQuery, state: FSMContext
         await callback.message.answer("❌ Список устарел. Нажмите кнопку еще раз.")
 
 # --- ЕДИНЫЙ ОБРАБОТЧИК ВСЕХ ТЕКСТОВЫХ СООБЩЕНИЙ ---
-@dp.message(BotStates.waiting_password)
-async def check_password(message: types.Message, state: FSMContext):
-    if message.text == LIBRARIAN_PASS:
-        await set_user_role(message.from_user.id, 'librarian')
-        await message.answer("✅ Авторизация успешна. Ждите вопросы. (Ответ: зажать сообщение -> Reply).")
-        await state.set_state(BotStates.librarian_chat)
-    else:
-        await message.answer("❌ Неверный пароль.")
-
 @dp.message(F.text)
 async def global_text_handler(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     
-    # 1. Проверяем, является ли пользователь библиотекарем по БАЗЕ ДАННЫХ (а не по стейту)
+    # 1. Проверяем, является ли пользователь библиотекарем по БАЗЕ ДАННЫХ
     role = await get_user_role(user_id)
     if role == 'librarian':
         if not message.reply_to_message:
@@ -496,7 +505,6 @@ async def global_text_handler(message: types.Message, state: FSMContext):
         
         if target_user_id:
             try:
-                # Отправляем без разметки, чтобы избежать ошибок парсинга
                 await bot.send_message(chat_id=target_user_id, text=f"👨‍💻 Ответ библиотекаря:\n\n{message.text}")
                 await send_followup(target_user_id)
                 await message.answer("✅ Отправлено студенту!")
