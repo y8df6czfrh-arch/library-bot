@@ -22,13 +22,14 @@ def calculate_hash(record: dict) -> str:
     raw = json.dumps(record_copy, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-def log_event(category: str, action: str, case_id: str):
-    """F5: Логирование без персональных данных"""
+# Добавили параметр response_time
+def log_event(category: str, action: str, case_id: str, response_time: float = 0.0):
     record = {
         "timestamp": datetime.now().isoformat(),
         "case_id": case_id,
         "category": category,
         "action": action,
+        "response_time_sec": response_time, # Записываем время
         "prev_hash": get_last_hash()
     }
     record["hash"] = calculate_hash(record)
