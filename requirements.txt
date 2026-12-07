@@ -1,5 +1,4 @@
-aiogram
-openai
-python-dotenv
+aiogram==3.4.1
+openai>=1.14.0
 aiohttp
-aiosqlite
+python-dotenv
