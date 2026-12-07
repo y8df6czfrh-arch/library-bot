@@ -26,9 +26,11 @@ load_dotenv()
 # --- Инициализация ---
 bot = Bot(token=getenv("TG_TOKEN"))
 dp = Dispatcher(storage=MemoryStorage())
+
+# Настраиваем клиент на Groq
 client = AsyncOpenAI(
-    base_url=getenv("LLM_BASE_URL"),
-    api_key=getenv("LLM_API_KEY"),
+    base_url="https://api.groq.com/openai/v1", # Базовый URL Groq
+    api_key=getenv("GROQ_API_KEY"),            # Берем ключ из переменных окружения
     timeout=30.0 
 )
 
@@ -294,14 +296,13 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     raw_content = ""
     try:
         response = await client.chat.completions.create(
-            model=getenv("LLM_MODEL"),
+            model="openai/gpt-oss-20b", # <--- ВСТАВЬ ИМЯ МОДЕЛИ ЗДЕСЬ
             messages=[{"role": "system", "content": sys_prompt}] + history,
-            temperature=0.4 # Чуть выше, чтобы не зацикливалась на формате
+            temperature=0.4
         )
         raw_content = response.choices[0].message.content.strip()
     except Exception as e:
         print(f"DEBUG: КРИТИЧЕСКАЯ ОШИБКА API: {e}", flush=True)
-
     timer_task.cancel()
     try: await status_msg.delete()
     except Exception: pass
