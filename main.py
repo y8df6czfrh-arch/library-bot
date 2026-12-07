@@ -57,9 +57,9 @@ class BotStates(StatesGroup):
     waiting_password = State()
     user_chat = State()
     librarian_chat = State()
-    waiting_clarification = State() # <--- НОВОЕ СОСТОЯНИЕ для уточнений
+    waiting_clarification = State()
 
-# --- Системный промпт (Обновлен) ---
+# --- Системный промпт ---
 SYSTEM_PROMPT = f"""Ты — ИИ-помощник библиотеки университета. 
 Твоя задача — отвечать на вопросы студентов, используя ТОЛЬКО предоставленную базу знаний.
 
@@ -85,17 +85,15 @@ SYSTEM_PROMPT = f"""Ты — ИИ-помощник библиотеки унив
 Оно должно быть самодостаточным! 
 ❌ Плохо: "Проверка наличия" 
 ✅ Хорошо: "Проверка наличия книги"
-❌ Плохо: "Выдача" 
-✅ Хорошо: "Правила выдачи книг"
 Если категория НЕ "вопрос по базе знаний", оставь поле topic пустым ("").
 
 УТОЧНЕНИЕ (need_clarification):
-Если пользователь делает "заявку" (просит найти книгу, забронировать, оставить заявку на комплектацию), но НЕ УКАЗАЛ важные детали (например, автора и точное название книги), ты ОБЯЗАН запросить уточнение.
+Если пользователь делает "заявку" (просит найти книгу, забронировать), но НЕ УКАЗАЛ важные детали (автора и название), ты ОБЯЗАН запросить уточнение.
 В этом случае: 
 - need_human = false (пока не получим детали, библиотекарю не шлем).
 - need_clarification = true.
 - В поле clarification_question напиши вопрос пользователю (например: "Пожалуйста, напишите автора и точное название книги.").
-Если пользователь указал все детали (и автора, и название, и т.д.), или если это обычный вопрос: need_clarification = false, clarification_question = "".
+Если пользователь указал все детали, или если это обычный вопрос: need_clarification = false, clarification_question = "".
 
 Твой ответ должен быть строго в формате JSON:
 {{
@@ -213,10 +211,15 @@ async def block_user(user_id: int):
         mark_dirty()
 
 def update_popular_queries(topic: str):
-    if not topic or len(topic) < 5 or len(topic) > 40: return
+    # Снизили порог до 3 символов, чтобы пропускать короткие темы
+    if not topic or len(topic) < 3 or len(topic) > 40: 
+        print(f"DEBUG: Тема '{topic}' отклонена (длина).", flush=True)
+        return
+        
     topic = topic.strip().capitalize()
     pq = db_cache.setdefault("popular_queries", {})
     pq[topic] = pq.get(topic, 0) + 1
+    print(f"DEBUG: Тема '{topic}' сохранена. Всего голосов: {pq[topic]}", flush=True)
     
     if len(pq) > 100:
         sorted_pq = sorted(pq.items(), key=lambda x: x[1], reverse=True)[:100]
@@ -240,20 +243,26 @@ async def run_live_timer(status_message: types.Message):
     except asyncio.CancelledError: pass
 
 async def send_to_librarian(user_id: int, category: str, original_text: str, final_text: str, case_id: str):
-    """Отправляет запрос библиотекарям."""
     librarians = await get_active_librarians()
     if not librarians:
         await bot.send_message(user_id, "(Сейчас нет библиотекарей онлайн).")
         return False
     
     for lib_id in librarians:
-        msg_text = f"❓ **Вопрос** (Кейс {case_id})\nКатегория: {category}\n\n"
+        # УБРАЛИ Markdown, чтобы избежать ошибок из-за спецсимволов
+        msg_text = f"❓ Вопрос (Кейс {case_id})\nКатегория: {category}\n\n"
         if original_text != final_text:
-            msg_text += f"Изначальный запрос: _{original_text}_\n\n"
-        msg_text += f"**Детали:** {final_text}\n\n_Reply для ответа._"
+            msg_text += f"Изначальный запрос: {original_text}\n\n"
+        msg_text += f"Детали: {final_text}\n\nReply для ответа."
         
-        sent_msg = await bot.send_message(chat_id=lib_id, text=msg_text, parse_mode="Markdown")
-        db_cache.setdefault("escalations", {})[f"{lib_id}:{sent_msg.message_id}"] = user_id
+        try:
+            sent_msg = await bot.send_message(chat_id=lib_id, text=msg_text)
+            db_cache.setdefault("escalations", {})[f"{lib_id}:{sent_msg.message_id}"] = user_id
+            print(f"DEBUG: Отправлено библиотекарю {lib_id}, msg_id: {sent_msg.message_id}, user_id: {user_id}", flush=True)
+        except Exception as e:
+            print(f"DEBUG: Ошибка отправки библиотекарю {lib_id}: {e}", flush=True)
+            await bot.send_message(user_id, "⚠️ Не удалось передать запрос библиотекарю. Попробуйте позже.")
+            return False
     mark_dirty()
     return True
 
@@ -298,13 +307,11 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         if category == "вопрос по базе знаний" and topic:
             update_popular_queries(topic)
 
-        # --- НОВАЯ ЛОГИКА: ЕСЛИ НУЖНО УТОЧНЕНИЕ ---
+        # --- ЛОГИКА УТОЧНЕНИЯ ---
         if need_clarification:
             await message.answer(answer + "\n\n" + clarification_question)
-            # Сохраняем оригинальный запрос в состояние
             await state.update_data(original_request=user_text, category=category, case_id=case_id)
             await state.set_state(BotStates.waiting_clarification)
-            # Не отправляем библиотекарю и не просим задать новый вопрос (ждем ответа)
             return 
 
         # --- ОБЫЧНАЯ ЛОГИКА ---
@@ -331,25 +338,22 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         await message.answer("Извините, произошла ошибка.")
         await send_followup(message.chat.id)
 
-# --- Обработчик УТОЧНЕНИЙ (новый хэндлер) ---
+# --- Обработчик УТОЧНЕНИЙ ---
 @dp.message(BotStates.waiting_clarification, F.text)
 async def handle_clarification(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     user_text = message.text
     
-    # Достаем сохраненные данные из контекста
     data = await state.get_data()
     original_request = data.get("original_request", "")
     category = data.get("category", "заявка")
     case_id = data.get("case_id", str(uuid.uuid4())[:8])
 
-    # Формируем финальный текст для библиотекаря
     final_request_text = user_text.strip()
     
     await message.answer("✅ Спасибо! Передаю ваш запрос библиотекарю с уточнениями.")
     await send_to_librarian(user_id, category, original_request, final_request_text, case_id)
     
-    # Сбрасываем состояние обратно в обычный чат
     await state.set_state(BotStates.user_chat)
     await send_followup(message.chat.id)
 
@@ -357,7 +361,7 @@ async def handle_clarification(message: types.Message, state: FSMContext):
 @dp.message(Command("reset"))
 async def cmd_reset(message: types.Message, state: FSMContext):
     await clear_history(message.from_user.id)
-    await state.clear() # Сброс состояния (если он ждал уточнения)
+    await state.clear()
     await message.answer("🧹 История диалога очищена.")
     await send_followup(message.chat.id)
 
@@ -425,6 +429,7 @@ async def show_popular_queries(callback: types.CallbackQuery, state: FSMContext)
         await callback.message.answer("Пока нет популярных запросов. Задайте свой вопрос!")
         return
 
+    # Сортируем по убыванию и берем топ-5
     top_queries = sorted(pq.items(), key=lambda x: x[1], reverse=True)[:5]
     user_popular_cache[callback.from_user.id] = [q[0] for q in top_queries]
 
@@ -480,20 +485,27 @@ async def handle_librarian_reply(message: types.Message, state: FSMContext):
     lib_id = message.from_user.id
     msg_id = message.reply_to_message.message_id
     key = f"{lib_id}:{msg_id}"
+    
+    print(f"DEBUG: Библиотекарь {lib_id} отвечает на msg_id {msg_id}. Ищем ключ: {key}", flush=True)
+    
     user_id = db_cache.get("escalations", {}).get(key)
 
     if user_id:
         try:
+            # Отправляем ответ пользователю (Markdown можно оставить, но лучше HTML)
             await bot.send_message(chat_id=user_id, text=f"👨‍💻 **Ответ библиотекаря:**\n\n{message.text}", parse_mode="Markdown")
             await send_followup(user_id)
             await message.answer("✅ Отправлено студенту!")
+            
             if key in db_cache["escalations"]:
                 del db_cache["escalations"][key]
                 mark_dirty()
         except Exception as e:
             await message.answer(f"❌ Ошибка отправки: {e}")
+            print(f"DEBUG: Ошибка отправки пользователю {user_id}: {e}", flush=True)
     else:
-        await message.answer("❌ Связь с вопросом потеряна.")
+        await message.answer("❌ Связь с вопросом потеряна (возможно, бот перезапускался).")
+        print(f"DEBUG: Ключ {key} не найден в базе эскалаций!", flush=True)
 
 async def handle_ping(request): return web.Response(text="Bot is running!")
 
