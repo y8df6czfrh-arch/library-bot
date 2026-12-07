@@ -5,10 +5,11 @@ import uuid
 import os
 import time
 import re
+import aiosqlite # Оставляем, если используешь локальную БД, но для Gist он не нужен
 from os import getenv
 from dotenv import load_dotenv
 
-import gists  # Новая библиотека для работы с Gist
+import aiohttp # Используем aiohttp для запросов к GitHub
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command, StateFilter
@@ -33,14 +34,11 @@ client = AsyncOpenAI(
 )
 
 LIBRARIAN_PASS = getenv("LIBRARIAN_PASSWORD", "admin123")
-
-# --- Инициализация Gist-клиента ---
+GITHUB_TOKEN = getenv("GITHUB_TOKEN")
 GIST_ID = getenv("GIST_ID")
 GIST_FILENAME = "bot_data.json"
-gist_client = gists.Client(getenv("GITHUB_TOKEN"))
 
-# Глобальный кэш данных для быстрого доступа
-# Структура: {"users": {user_id: role}, "histories": {user_id: [...]}, "escalations": {"lib_id:msg_id": user_id}}
+# Глобальный кэш данных
 db_cache = {}
 
 # База знаний
@@ -86,32 +84,56 @@ SYSTEM_PROMPT = f"""Ты — ИИ-помощник библиотеки унив
   "need_human": true/false
 }}"""
 
-# --- Функции для работы с Gist (вместо SQL) ---
+# --- Функции для работы с Gist (напрямую через aiohttp) ---
 async def load_data_from_gist():
     """Загружает данные из Gist при старте."""
     global db_cache
+    url = f"https://api.github.com/gists/{GIST_ID}"
+    headers = {
+        "Authorization": f"token {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github.v3+json"
+    }
     try:
-        gist = await gist_client.get_gist(GIST_ID)
-        # Получаем содержимое файла
-        content_str = gist.files[GIST_FILENAME].content
-        db_cache = json.loads(content_str)
-        logging.info("Данные успешно загружены из Gist.")
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    content_str = data["files"][GIST_FILENAME]["content"]
+                    db_cache = json.loads(content_str)
+                    logging.info("Данные успешно загружены из Gist.")
+                else:
+                    logging.warning(f"Не удалось загрузить Gist. Статус: {response.status}. Создана новая структура.")
+                    db_cache = {"users": {}, "histories": {}, "escalations": {}}
     except Exception as e:
-        logging.warning(f"Не удалось загрузить данные из Gist (возможно, он пуст). Будет создана новая структура. Ошибка: {e}")
-        # Создаем базовую структуру, если файл пуст или отсутствует
+        logging.error(f"Ошибка загрузки из Gist: {e}")
         db_cache = {"users": {}, "histories": {}, "escalations": {}}
 
 async def save_data_to_gist():
     """Сохраняет текущий кэш данных в Gist."""
+    url = f"https://api.github.com/gists/{GIST_ID}"
+    headers = {
+        "Authorization": f"token {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    content_str = json.dumps(db_cache, ensure_ascii=False, indent=2)
+    payload = {
+        "files": {
+            GIST_FILENAME: {
+                "content": content_str
+            }
+        }
+    }
     try:
-        content_str = json.dumps(db_cache, ensure_ascii=False, indent=2)
-        # Редактируем файл в Gist
-        await gist_client.edit_gist(GIST_ID, files={GIST_FILENAME: {"content": content_str}})
-        logging.info("Данные успешно сохранены в Gist.")
+        async with aiohttp.ClientSession() as session:
+            async with session.patch(url, headers=headers, json=payload) as response:
+                if response.status == 200:
+                    logging.info("Данные успешно сохранены в Gist.")
+                else:
+                    logging.error(f"Ошибка сохранения в Gist. Статус: {response.status}")
     except Exception as e:
         logging.error(f"ОШИБКА СОХРАНЕНИЯ В GIST: {e}")
 
-# --- Обертки для удобной работы (аналоги SQL-функций) ---
+# --- Обертки для работы с данными (без изменений) ---
 async def get_user_role(user_id: int) -> str | None:
     return db_cache.get("users", {}).get(str(user_id))
 
@@ -121,7 +143,6 @@ async def set_user_role(user_id: int, role: str):
     await save_data_to_gist()
 
 async def get_history(user_id: int) -> list:
-    # Возвращаем последние 4 сообщения
     hist = db_cache.get("histories", {}).get(str(user_id), [])
     return hist[-4:]
 
@@ -132,7 +153,6 @@ async def add_history(user_id: int, role: str, content: str):
     
     db_cache["histories"][str(user_id)].append({"role": role, "content": content})
     
-    # Ограничиваем историю 10 сообщениями, чтобы не раздувать файл
     if len(db_cache["histories"][str(user_id)]) > 10:
         db_cache["histories"][str(user_id)] = db_cache["histories"][str(user_id)][-10:]
         
@@ -160,13 +180,12 @@ async def run_live_timer(status_message: types.Message):
     except asyncio.CancelledError:
         pass
 
-# --- 0. Команда сброса истории ---
+# --- Обработчики команд (без изменений) ---
 @dp.message(Command("reset"))
 async def cmd_reset(message: types.Message):
     await clear_history(message.from_user.id)
     await message.answer("🧹 История вашего диалога очищена.")
 
-# --- 1. Старт и выбор роли ---
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
@@ -216,7 +235,6 @@ async def process_librarian_role(callback: types.CallbackQuery, state: FSMContex
         await callback.message.answer("Введите пароль для входа в аккаунт библиотекаря:")
     await state.set_state(BotStates.waiting_password)
 
-# --- 2. Авторизация библиотекаря ---
 @dp.message(BotStates.waiting_password)
 async def check_password(message: types.Message, state: FSMContext):
     if message.text == LIBRARIAN_PASS:
@@ -226,7 +244,6 @@ async def check_password(message: types.Message, state: FSMContext):
     else:
         await message.answer("❌ Неверный пароль.")
 
-# --- 3. Логика общения пользователя ---
 @dp.message(BotStates.user_chat, F.text)
 async def handle_user_message(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
@@ -280,11 +297,10 @@ async def handle_user_message(message: types.Message, state: FSMContext):
                     text=f"❓ **Новый вопрос** (Кейс {case_id})\nКатегория: {category}\n\nТекст: {user_text}\n\n_Чтобы ответить, сделайте Reply._",
                     parse_mode="Markdown"
                 )
-                # Сохраняем связку в кэш и Gist
                 if "escalations" not in db_cache: db_cache["escalations"] = {}
                 db_cache["escalations"][f"{lib_id}:{sent_msg.message_id}"] = user_id
             
-            await save_data_to_gist() # Сохраняем изменения
+            await save_data_to_gist()
         else:
             action = "answered"
             await message.answer(answer)
@@ -303,7 +319,6 @@ async def handle_user_message(message: types.Message, state: FSMContext):
         logging.error(f"Ошибка LLM: {e}")
         await message.answer("Извините, произошла ошибка при обработке запроса.")
 
-# --- 4. Логика ответа библиотекаря ---
 @dp.message(BotStates.librarian_chat, F.text)
 async def handle_librarian_reply(message: types.Message, state: FSMContext):
     if not message.reply_to_message:
@@ -325,7 +340,6 @@ async def handle_librarian_reply(message: types.Message, state: FSMContext):
             )
             await message.answer("✅ Ответ успешно отправлен студенту!")
             
-            # Удаляем связку
             if "escalations" in db_cache and key in db_cache["escalations"]:
                 del db_cache["escalations"][key]
                 await save_data_to_gist()
@@ -352,7 +366,7 @@ async def start_web_server():
 async def main():
     logging.basicConfig(level=logging.INFO)
     print("Бот запущен...")
-    await load_data_from_gist()  # <-- Загружаем данные при старте
+    await load_data_from_gist()
     await asyncio.gather(
         start_web_server(),
         dp.start_polling(bot)
