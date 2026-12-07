@@ -147,23 +147,18 @@ def update_popular_queries(new_topic: str):
     new_topic = new_topic.strip().capitalize()
     pq = db_cache.setdefault("popular_queries", {})
     
-    if not pq: 
-        pq[new_topic] = 1
-        return
+    if not pq: pq[new_topic] = 1; return
 
     existing_topics = list(pq.keys())
-    # Ищем совпадения с порогом 0.6 (60% схожести)
     matches = difflib.get_close_matches(new_topic, existing_topics, n=1, cutoff=0.6)
 
     if matches:
         matched_topic = matches[0]
         count = pq[matched_topic]
         
-        # Если новая формулировка ДЛИННЕЕ и ПОНЯТНЕЕ (до 40 символов), заменяем старую
         if len(new_topic) > len(matched_topic) and len(new_topic) <= 40:
             del pq[matched_topic]
             pq[new_topic] = count + 1
-            print(f"DEBUG: Заменена тема '{matched_topic}' на '{new_topic}'", flush=True)
         else:
             pq[matched_topic] = count + 1
     else:
@@ -203,9 +198,12 @@ async def send_to_librarian(user_id: int, original_text: str, final_text: str, c
     await save_data_to_gist()
     return True
 
-# --- 6. ПАРСЕР ---
+# --- 6. ПАРСЕР (Очистка от мусора Groq) ---
 def parse_llm_response(text: str):
-    result = {"category": "off_topic", "topic": "", "answer": text.strip(), "need_clarification": False, "clarification_question": ""}
+    # Очищаем от технических артефактов модели
+    text = text.replace("<|constrain|>", "").replace("<|im_end|>", "").replace("<|eot_id|>", "").strip()
+    
+    result = {"category": "off_topic", "topic": "", "answer": text, "need_clarification": False, "clarification_question": ""}
     if not text: return result
     try:
         cat_m = re.search(r'КАТЕГОРИЯ:\s*(.*)', text, re.IGNORECASE)
@@ -216,10 +214,13 @@ def parse_llm_response(text: str):
             elif "human" in c or "человек" in c or "заявк" in c: result["category"] = "need_human"
             elif "clar" in c or "уточн" in c: result["category"] = "need_clarification"
             else: result["category"] = "off_topic"
+            
         top_m = re.search(r'ТЕМА:\s*(.*)', text, re.IGNORECASE)
         if top_m and top_m.group(1).strip().lower() not in ["", "нет", "пусто", "-"]: result["topic"] = top_m.group(1).strip()
+        
         ans_m = re.search(r'ОТВЕТ:\s*(.*)', text, re.IGNORECASE | re.DOTALL)
         if ans_m: result["answer"] = ans_m.group(1).split("УТОЧНЕНИЕ:")[0].strip()
+        
         clar_m = re.search(r'УТОЧНЕНИЕ:\s*(.*)', text, re.IGNORECASE)
         if clar_m and clar_m.group(1).strip().lower() not in ["", "нет", "пусто", "-"]:
             result["need_clarification"] = True
@@ -238,39 +239,33 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     await add_history(user_id, "user", user_text)
     history = await get_history(user_id)
 
-    # Получаем текущие темы, чтобы нейросеть могла использовать их
     current_topics = list(db_cache.get("popular_queries", {}).keys())
     topics_instruction = ""
     if current_topics:
         topics_str = ", ".join([f'"{t}"' for t in current_topics[:15]])
-        topics_instruction = f"""
-        ВАЖНО: Список уже существующих тем: [{topics_str}].
-        Если текущий вопрос пользователя семантически подходит под одну из этих тем, используй ИМЕННО ЕЁ дословно в поле ТЕМА. 
-        Если существующая тема кажется тебе слишком короткой или непонятной, ты можешь предложить более удачную формулировку.
-        """
+        topics_instruction = f"СПИСОК СУЩЕСТВУЮЩИХ ТЕМ: [{topics_str}]. Если вопрос подходит, используй ИМЕННО ИХ."
 
-    sys_prompt = f"""Ты — ИИ-помощник библиотеки. Отвечай на вопросы студентов.
-    БАЗА ЗНАНИЙ:
+    sys_prompt = f"""Ты — строгий ИИ-помощник библиотеки. 
+    ТВОЯ БАЗА ЗНАНИЙ:
     {KB_TEXT}
 
-    ПРАВИЛА КАТЕГОРИЙ:
-    1. "library_question" - вопросы про книги, работу библиотеки (режим работы, выдача, правила).
-    2. "chit_chat" - светская беседа ("как дела?", "ты можешь писать смайликами?", "привет"). Отвечай дружелюбно и вежливо.
-    3. "off_topic" - прямые вопросы не по теме (политика, наука, математика). Ответ строго: "Я консультирую только по вопросам работы библиотеки."
-    4. "need_clarification" - просят забронировать/найти книгу БЕЗ названия/автора. Спроси автора и название.
-    5. "need_human" - просят забронировать/найти книгу С автором/названием (жалобы, сложные заявки).
+    КРИТИЧЕСКИЕ ПРАВИЛА:
+    1. ЗАПРЕЩЕНО выдумывать ответы, считать что-то в уме или использовать знания вне БАЗЫ ЗНАНИЙ. Если точного ответа нет в базе, пиши: "В базе знаний нет этой информации, я передал вопрос библиотекарю." (категория need_human).
+    2. Если пользователь просит изменить стиль (смайлики, язык) — это "chit_chat", отвечай дружелюбно. НЕ отправляй это библиотекарю.
+    3. Если вопрос политика/наука — это "off_topic". Ответ: "Я консультирую только по библиотеке."
+    4. Просьба найти книгу БЕЗ названия — "need_clarification".
+    5. Просьба найти книгу С названием — "need_human".
 
     ПРАВИЛА ТЕМЫ (topic):
-    - Заполняется ТОЛЬКО для "library_question" и "need_human".
-    - Суть в 2-5 слов (до 35 символов), на РУССКОМ языке.
-    - Сделай тему понятной (например, "Правила выдачи книг", а не просто "Выдача").
+    - ТОЛЬКО для "library_question" и "need_human".
+    - 2-5 слов на РУССКОМ (до 35 символов).
     {topics_instruction}
 
-    ТВОЙ ОТВЕТ ДОЛЖЕН БЫТЬ СТРОГО В ТАКОМ ФОРМАТЕ (без markdown):
+    ФОРМАТ ОТВЕТА (без markdown, без лишнего текста, без тегов):
     КАТЕГОРИЯ: [категория]
-    ТЕМА: [суть вопроса, если применимо. Иначе пусто]
+    ТЕМА: [суть, если применимо, иначе пусто]
     ОТВЕТ: [ответ]
-    УТОЧНЕНИЕ: [вопрос, если нужно. Иначе пусто]
+    УТОЧНЕНИЕ: [вопрос, если нужно, иначе пусто]
     """
 
     raw_content = ""
@@ -278,7 +273,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         response = await client.chat.completions.create(
             model=MODEL_NAME,
             messages=[{"role": "system", "content": sys_prompt}] + history,
-            temperature=0.3
+            temperature=0.1 # Снизили температуру, чтобы модель меньше фантазировала
         )
         raw_content = response.choices[0].message.content.strip()
     except Exception as e:
@@ -302,7 +297,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await add_history(user_id, "assistant", answer)
 
-    # Обновляем топ ТОЛЬКО для библиотечных вопросов
     if category in ["library_question", "need_human"] and topic: 
         update_popular_queries(topic)
 
@@ -316,7 +310,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         await message.answer(answer + "\n\n👨‍💻 Я передал ваш вопрос библиотекарю.")
         await send_to_librarian(user_id, user_text, user_text, case_id)
     else:
-        # Для library_question, chit_chat и off_topic
         await message.answer(answer)
 
     await send_followup(message.chat.id)
@@ -326,6 +319,17 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 async def cmd_reset(message: types.Message, state: FSMContext):
     await clear_history(message.from_user.id); await state.clear()
     await message.answer("🧹 История диалога очищена."); await send_followup(message.chat.id)
+
+@dp.message(Command("cancel"))
+async def cmd_cancel(message: types.Message, state: FSMContext):
+    # Выход из режима уточнения
+    current_state = await state.get_state()
+    if current_state == BotStates.waiting_clarification.state:
+        await state.set_state(BotStates.user_chat)
+        await message.answer("❌ Уточнение отменено. Вы вернулись в обычный режим.")
+        await send_followup(message.chat.id)
+    else:
+        await message.answer("Вам нечего отменять.")
 
 @dp.message(Command("clearall"))
 async def cmd_clearall(message: types.Message, state: FSMContext):
@@ -340,7 +344,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
     role = await get_user_role(user_id)
     if role == 'librarian': await message.answer("Вы авторизованы как Библиотекарь. (Выйти: /logout)"); await state.clear(); return
     elif role == 'user':
-        await message.answer("Вы вошли как Пользователь. Задайте вопрос!")
+        await message.answer("Вы вошли как Пользователь. Задайте вопрос! (Сбросить: /reset)")
         await state.set_state(BotStates.user_chat); await send_followup(message.chat.id); return
 
     await state.clear()
@@ -406,7 +410,6 @@ async def global_text_handler(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     role = await get_user_role(user_id)
     
-    # Библиотекарь
     if role == 'librarian':
         if not message.reply_to_message: await message.answer("⚠️ Чтобы ответить, зажмите сообщение с вопросом и выберите 'Ответ' (Reply)."); return
         key = f"{user_id}:{message.reply_to_message.message_id}"
@@ -420,15 +423,14 @@ async def global_text_handler(message: types.Message, state: FSMContext):
         else: await message.answer("❌ Связь с вопросом потеряна.")
         return
         
-    # Блокировка и цензура
     if await is_user_blocked(user_id): await message.answer("⛔ Вы были заблокированы за нарушение правил общения."); return
+
     if PROFANITY_REGEX.search(message.text):
         warnings = await add_warning(user_id)
         if warnings >= 3: await block_user(user_id); await message.answer("🚫 **Вы заблокированы навсегда.** Причина: нецензурная лексика.")
         else: await message.answer(f"⚠️ **Предупреждение {warnings}/3.** Нецензурная лексика запрещена."); await send_followup(message.chat.id)
         return 
 
-    # Уточнение
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
         data = await state.get_data()
@@ -437,7 +439,6 @@ async def global_text_handler(message: types.Message, state: FSMContext):
         await state.set_state(BotStates.user_chat); await send_followup(message.chat.id)
         return
 
-    # Обычный запрос
     await process_user_query(message, message.text, state)
 
 # --- 9. RENDER ---
