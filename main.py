@@ -43,8 +43,8 @@ db_is_loaded = False
 user_popular_cache = {} 
 
 PROFANITY_REGEX = re.compile(r'(?i)\b(ху[йяе]|пизд|бля[дт]|залуп|мудак|мудил|пидор|шлюх|дроч|гандон|сучар|сукин|манда|вагин|жоп[аыу]|г[ао]вн|срак)\b')
-# Фильтр для бессмысленного спама
-SPAM_REGEX = re.compile(r'(?i)^(лол|кек|ахах|хех|ахаха|лмао|рофл|азаза|ааа|эээ|ну|да|нет|\W+)$')
+# Обновленный фильтр спама (добавили олол, пук и т.д.)
+SPAM_REGEX = re.compile(r'(?i)^(лол|кек|ахах|хех|ахаха|лмао|рофл|азаза|ааа|эээ|ну|да|нет|пук|олол|\W+)$')
 
 try:
     with open("kb.json", "r", encoding="utf-8") as f:
@@ -247,7 +247,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     user_id = message.from_user.id
     case_id = str(uuid.uuid4())[:8]
     
-    # ЕСЛИ ЭТО МУСОР (лол, кек) - ОТВЕЧАЕМ СРАЗУ БЕЗ НЕЙРОСЕТИ
+    # ФИЛЬТР СПАМА
     if SPAM_REGEX.match(user_text.strip()):
         await message.answer("Я не совсем понял. Задайте вопрос по работе библиотеки.")
         await send_followup(message.chat.id)
@@ -272,16 +272,18 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     КРИТИЧЕСКИЕ ПРАВИЛА:
     1. Если ответа нет в базе, пиши: "В базе знаний нет этой информации, я передал вопрос библиотекарю." (категория need_human).
        ⚠️ ВАЖНО: Для категории need_human поле ТЕМА ВСЕГДА ДОЛЖНО БЫТЬ ПУСТЫМ.
-    2. Если пользователь шутит, пишет "как дела", "ты краш", "пиши со смайликами" — это "chit_chat". 
-       ❌ ЗАПРЕЩЕНО задавать встречные вопросы. 
-       ✅ Отвечай коротко. Пример: "У меня всё отлично! Чем могу помочь в библиотеке? 😊"
+    2. ПРАВИЛА CHIT_CHAT:
+       - Если пользователь пишет "Привет", "Здравствуйте" -> отвечай: "Привет! Чем я могу помочь вам в библиотеке?"
+       - Если пользователь пишет "Как дела" -> отвечай: "У меня всё отлично! Чем могу помочь?"
+       - Если пишет "Ты краш" или просит смайлики -> отвечай дружелюбно.
+       ❌ ЗАПРЕЩЕНО задавать встречные вопросы (не спрашивай "А как у тебя дела?").
     3. Вопросы про политику, науку, личные темы — это "off_topic". Ответ: "Я консультирую только по библиотеке."
     
-    ⚠️ ПРАВИЛА ПОИСКА КНИГ (ОЧЕНЬ ВАЖНО):
-    4. Если пользователь спрашивает про наличие книги (есть ли книга, можно ли найти), но НЕ УКАЗАЛ точное название и автора — это "need_clarification". 
+    ⚠️ ПРАВИЛА ПОИСКА КНИГ:
+    4. Если пользователь спрашивает про наличие книги, но НЕ УКАЗАЛ точное название и автора — это "need_clarification". 
        В поле УТОЧНЕНИЕ напиши: "Пожалуйста, уточните автора и точное название книги."
-       ТЕМА заполняется (например, "Наличие книги Пушкина").
-    5. Если пользователь УЖЕ указал автора и название (например, "Пушкин Война и мир"), но в базе этого нет — это "need_human" (передаем библиотекарю).
+       В поле ОТВЕТ напиши: "Я могу помочь вам с поиском."
+    5. Если пользователь УЖЕ указал автора и название, но в базе этого нет — это "need_human" (передаем библиотекарю).
 
     ПРАВИЛА ТЕМЫ (topic):
     - Заполняется для "library_question" и "need_clarification".
@@ -329,7 +331,12 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         update_popular_queries(topic)
 
     if need_clar and category == "need_clarification":
-        await message.answer(answer + "\n\n" + clar_q)
+        # ЗАЩИТА ОТ ДУБЛИРОВАНИЯ: если ответ и уточнение одинаковые, отправляем только уточнение
+        if answer.strip().lower() == clar_q.strip().lower():
+            await message.answer(clar_q)
+        else:
+            await message.answer(answer + "\n\n" + clar_q)
+            
         await state.update_data(original_request=user_text, case_id=case_id)
         await state.set_state(BotStates.waiting_clarification)
         return 
@@ -430,9 +437,12 @@ async def process_popular_click(callback: types.CallbackQuery, state: FSMContext
     await callback.answer(); user_id = callback.from_user.id; idx = int(callback.data.split("_")[1])
     query_list = user_popular_cache.get(user_id, [])
     if idx < len(query_list):
-        await callback.message.answer(f"Ваш запрос: {query_list[idx]}")
-        await process_user_query(callback.message, query_list[idx], state)
+        await message_reply_pop(callback.message, query_list[idx], state)
     else: await callback.message.answer("❌ Список устарел. Нажмите кнопку еще раз.")
+
+async def message_reply_pop(message: types.Message, text: str, state: FSMContext):
+    await message.answer(f"Ваш запрос: {text}")
+    await process_user_query(message, text, state)
 
 @dp.message(F.text)
 async def global_text_handler(message: types.Message, state: FSMContext):
@@ -462,7 +472,8 @@ async def global_text_handler(message: types.Message, state: FSMContext):
 
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
-        if len(message.text.strip()) < 3 or SPAM_REGEX.match(message.text.strip()) or message.text.lower() in ["что делаешь?", "как дела?", "привет"]:
+        # Если пользователь пишет "пук", "лол" или короче 3 символов - отменяем
+        if len(message.text.strip()) < 3 or SPAM_REGEX.match(message.text.strip()):
             await state.set_state(BotStates.user_chat)
             await message.answer("Похоже, вы передумали искать книгу. Возвращаемся в обычный режим.")
             await send_followup(message.chat.id)
@@ -476,6 +487,23 @@ async def global_text_handler(message: types.Message, state: FSMContext):
 
     await process_user_query(message, message.text, state)
 
+# --- УВЕДОМЛЕНИЕ ОБ ОБНОВЛЕНИИ ---
+async def notify_users_on_startup():
+    await asyncio.sleep(5) 
+    user_ids = [int(uid) for uid in db_cache.get("users", {}).keys()]
+    if not user_ids: return
+        
+    print(f"--> Отправка уведомления об обновлении {len(user_ids)} пользователям...", flush=True)
+    text = "🚀 **Чат-бот обновлён до актуальной версии!**\nТеперь я работаю ещё лучше. Задайте ваш вопрос или нажмите /start."
+    
+    for user_id in user_ids:
+        try:
+            await bot.send_message(chat_id=user_id, text=text, parse_mode="Markdown")
+            await asyncio.sleep(0.05) 
+        except Exception: pass
+            
+    print("--> Уведомления отправлены.", flush=True)
+
 # --- 9. RENDER ---
 async def handle_ping(request): return web.Response(text="Bot is running!")
 async def start_web_server():
@@ -485,44 +513,13 @@ async def start_web_server():
     site = web.TCPSite(runner, '0.0.0.0', port); await site.start()
     print(f"--> Веб-сервер запущен на порту {port}", flush=True)
 
-# --- УВЕДОМЛЕНИЕ ОБ ОБНОВЛЕНИИ ---
-async def notify_users_on_startup():
-    # Ждем 5 секунд, чтобы бот точно запустился и был готов отправлять сообщения
-    await asyncio.sleep(5) 
-    
-    # Получаем список всех ID из базы данных
-    user_ids = [int(uid) for uid in db_cache.get("users", {}).keys()]
-    
-    if not user_ids:
-        print("--> Нет пользователей для уведомления.", flush=True)
-        return
-        
-    print(f"--> Отправка уведомления об обновлении {len(user_ids)} пользователям...", flush=True)
-    text = "🚀 **Чат-бот обновлён до актуальной версии!**\nТеперь я работаю ещё лучше. Задайте ваш вопрос или нажмите /start."
-    
-    for user_id in user_ids:
-        try:
-            await bot.send_message(chat_id=user_id, text=text, parse_mode="Markdown")
-            # Небольшая пауза, чтобы не превысить лимиты Telegram (не более 30 сообщений в секунду)
-            await asyncio.sleep(0.05) 
-        except Exception as e:
-            # Если пользователь заблокировал бота, мы просто игнорируем ошибку и идем дальше
-            pass
-            
-    print("--> Уведомления отправлены.", flush=True)
-    
 async def main():
     logging.basicConfig(level=logging.INFO)
     print("=== БОТ ЗАПУЩЕН ===", flush=True)
     await load_data_from_gist()
-    
-    # Запускаем фоновые задачи
-    asyncio.create_task(auto_save_loop())
-    asyncio.create_task(keep_alive_loop())
-    asyncio.create_task(notify_users_on_startup()) # <--- ДОБАВЛЕНА ЭТА СТРОКА
-    
-    await start_web_server()
-    await dp.start_polling(bot)
+    asyncio.create_task(auto_save_loop()); asyncio.create_task(keep_alive_loop())
+    asyncio.create_task(notify_users_on_startup())
+    await start_web_server(); await dp.start_polling(bot)
 
 if __name__ == "__main__":
     asyncio.run(main())
