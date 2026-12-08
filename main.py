@@ -5,6 +5,7 @@ import uuid
 import os
 import time
 import re
+import difflib
 from os import getenv
 from dotenv import load_dotenv
 
@@ -45,13 +46,10 @@ user_popular_cache = {}
 PROFANITY_REGEX = re.compile(r'(?i)\b(ху[йяе]|пизд|бля[дт]|залуп|мудак|мудил|пидор|шлюх|дроч|гандон|сучар|сукин|манда|вагин|жоп[аыу]|г[ао]вн|срак)\b')
 SPAM_REGEX = re.compile(r'(?i)^(лол|кек|ахах|хех|ахаха|лмао|рофл|азаза|ааа|эээ|ну|да|нет|пук|олол|\W+)$')
 
-# --- УМНАЯ ПРОВЕРКА НА БЕССМЫСЛИЦУ ---
 def is_gibberish(text: str) -> bool:
     text = text.strip().lower()
     if len(text) < 3: return True
-    # Если нет ни одной гласной буквы - это бред
     if not re.search(r'[аеёиоуыэюяaeiouy]', text): return True
-    # Если 4 и более согласных подряд - это бред (например, "АТВАРЬЮЛВ")
     if re.search(r'[бвгджзйклмнпрстфхцчшщbcdfghjklmnpqrstvwxz]{4,}', text): return True
     return False
 
@@ -156,18 +154,24 @@ def update_popular_queries(new_topic: str):
     if not new_topic or len(new_topic) < 3: return
     new_topic = new_topic.strip().capitalize()
     
-    # Расширенный черный список
     blacklist = ["ответ:", "тема:", "library_question", "need_human", "need_clarification", "chit_chat", "off_topic", "стиль общения", "books take home", "смайлики"]
     if any(bad_word in new_topic.lower() for bad_word in blacklist): return
 
     pq = db_cache.setdefault("popular_queries", {})
     if not pq: pq[new_topic] = 1; return
 
+    # 1. Ищем точное совпадение
     exact_match = None
     for existing in pq.keys():
         if existing.lower().strip() == new_topic.lower().strip():
             exact_match = existing
             break
+
+    # 2. Если точного нет, ищем похожее на 85% (защита от "Выдача книг" и "Выдача книги")
+    if not exact_match:
+        matches = difflib.get_close_matches(new_topic, list(pq.keys()), n=1, cutoff=0.85)
+        if matches:
+            exact_match = matches[0]
 
     if exact_match:
         pq[exact_match] += 1
@@ -257,7 +261,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     user_id = message.from_user.id
     case_id = str(uuid.uuid4())[:8]
     
-    # ПРОВЕРКА НА СПАМ И БЕССМЫСЛИЦУ ДО ОТПРАВКИ В НЕЙРОСЕТЬ
     if SPAM_REGEX.match(user_text.strip()) or is_gibberish(user_text):
         await message.answer("Я не совсем понял. Задайте вопрос по работе библиотеки.")
         await send_followup(message.chat.id)
@@ -287,17 +290,19 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
        - "Как дела" -> "У меня всё отлично! Чем могу помочь?"
        ❌ ЗАПРЕЩЕНО задавать встречные вопросы.
     3. Политика, наука, личные темы — "off_topic". Ответ: "Я консультирую только по библиотеке."
-    4. Если текст выглядит как бессмыслица (набор букв без смысла), пиши категорию "chit_chat" и ответ: "Я вас не понял. Задайте вопрос по работе библиотеки."
+    4. Если текст выглядит как бессмыслица — "chit_chat" и ответ: "Я вас не понял. Задайте вопрос по работе библиотеки."
     
     ⚠️ ПРАВИЛА ПОИСКА КНИГ:
     5. Пользователь спрашивает про наличие книги, но НЕ УКАЗАЛ точное название и автора — это "need_clarification". 
-       В поле УТОЧНЕНИЕ напиши: "Пожалуйста, уточните автора и точное название книги."
-       В поле ОТВЕТ напиши: "Я могу помочь вам с поиском."
-    6. Пользователь УЖЕ указал автора и название, но в базе нет — это "need_human".
+       В поле ТЕМА напиши: "Поиск книги".
+       В поле ОТВЕТ напиши: "Пожалуйста, уточните автора и точное название книги."
+       В поле УТОЧНЕНИЕ оставь пусто.
+    6. Пользователь УЖЕ указал автора и название, но в базе нет — это "need_human". (ТЕМА ПУСТАЯ!).
 
     ПРАВИЛА ТЕМЫ (topic):
     - Заполняется для "library_question" и "need_clarification".
     - 2-5 слов на РУССКОМ (до 35 символов).
+    - Для "library_question" ОБЯЗАТЕЛЬНО придумай краткую тему (например: "Выдача книг", "Режим работы", "Запись в библиотеку").
     - ⚠️ КРИТИЧЕСКОЕ ПРАВИЛО: Если вопрос по смыслу совпадает с темой из СПИСКА, используй ИМЕННО ЕЁ. Никогда не пиши в ТЕМУ слова "library_question" и т.д.
     {topics_instruction}
 
@@ -337,15 +342,12 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await add_history(user_id, "assistant", answer)
 
+    # ИСПРАВЛЕНИЕ: Если это вопрос по библиотеке или запрос на уточнение - добавляем в топ
     if category in ["library_question", "need_clarification"] and topic: 
         update_popular_queries(topic)
 
     if need_clar and category == "need_clarification":
-        if answer.strip().lower() == clar_q.strip().lower():
-            await message.answer(clar_q)
-        else:
-            await message.answer(answer + "\n\n" + clar_q)
-            
+        await message.answer(answer)
         await state.update_data(original_request=user_text, case_id=case_id)
         await state.set_state(BotStates.waiting_clarification)
         return 
@@ -481,7 +483,6 @@ async def global_text_handler(message: types.Message, state: FSMContext):
 
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
-        # УМНАЯ ЗАЩИТА ОТ БРЕДА В УТОЧНЕНИЯХ
         if is_gibberish(message.text):
             await state.set_state(BotStates.user_chat)
             await message.answer("Похоже, вы ввели бессмыслицу. Возвращаемся в обычный режим.")
@@ -489,8 +490,14 @@ async def global_text_handler(message: types.Message, state: FSMContext):
             return
 
         data = await state.get_data()
+        original_request = data.get("original_request", "")
+        
+        # ИСПРАВЛЕНИЕ: Когда пользователь уточнил книгу, добавляем ЕЁ в топ!
+        new_topic = f"Поиск: {message.text.strip()[:25].capitalize()}"
+        update_popular_queries(new_topic)
+
         await message.answer("✅ Спасибо! Передаю ваш запрос библиотекарю с уточнениями.")
-        await send_to_librarian(user_id, data.get("original_request", ""), message.text, data.get("case_id", ""))
+        await send_to_librarian(user_id, original_request, message.text, data.get("case_id", ""))
         await state.set_state(BotStates.user_chat); await send_followup(message.chat.id)
         return
 
