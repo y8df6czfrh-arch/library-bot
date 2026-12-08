@@ -146,6 +146,7 @@ def update_popular_queries(new_topic: str):
     if not new_topic or len(new_topic) < 3: return
     new_topic = new_topic.strip().capitalize()
     
+    # Отсекаем технический мусор
     if "ответ:" in new_topic.lower() or "тема:" in new_topic.lower(): return
     if new_topic.lower() in ["стиль общения", "books take home", "смайлики"]: return
 
@@ -224,19 +225,20 @@ def parse_llm_response(text: str):
             result["topic"] = top_m.group(1).strip()
             
         # ОТВЕТ (Берем всё после ОТВЕТ: и до УТОЧНЕНИЕ:)
-        ans_m = re.search(r'ОТВЕТ:\s*(.*?)(?=УТОЧНЕНИЕ:|$)', text, re.IGNORECASE | re.DOTALL)
+        ans_m = re.search(r'ОТВЕТ:\s*(.*)', text, re.IGNORECASE | re.DOTALL)
         if ans_m: 
             ans_text = ans_m.group(1).strip()
-            # На всякий случай убираем "ОТВЕТ:", если он затесался в текст
-            ans_text = re.sub(r'^ОТВЕТ:\s*', '', ans_text, flags=re.IGNORECASE)
+            ans_text = re.split(r'УТОЧНЕНИЕ:', ans_text, flags=re.IGNORECASE)[0].strip()
+            # Убиваем все оставшиеся "ОТВЕТ:" внутри текста
+            ans_text = re.sub(r'(?i)ОТВЕТ:\s*', '', ans_text)
+            ans_text = ans_text.strip(" .") # Убираем лишние точки
             result["answer"] = ans_text
         else:
-            # Если тега нет, чистим вручную
             clean = re.sub(r'КАТЕГОРИЯ:\s*.*?\n', '', text, flags=re.IGNORECASE)
             clean = re.sub(r'ТЕМА:\s*.*?\n', '', clean, flags=re.IGNORECASE)
             clean = re.sub(r'УТОЧНЕНИЕ:\s*.*?\n', '', clean, flags=re.IGNORECASE)
-            clean = re.sub(r'ОТВЕТ:\s*', '', clean, flags=re.IGNORECASE)
-            result["answer"] = clean.strip()
+            clean = re.sub(r'(?i)ОТВЕТ:\s*', '', clean)
+            result["answer"] = clean.strip(" .")
             
         # Уточнение
         clar_m = re.search(r'УТОЧНЕНИЕ:\s*([^\n]+)', text, re.IGNORECASE)
@@ -246,7 +248,7 @@ def parse_llm_response(text: str):
             
     except Exception as e: 
         print(f"DEBUG Парсер: {e}", flush=True)
-        result["answer"] = text
+        result["answer"] = text.strip(" .")
         
     return result
 
@@ -274,10 +276,10 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     КРИТИЧЕСКИЕ ПРАВИЛА (ОЧЕНЬ ВАЖНО):
     1. ЗАПРЕЩЕНО выдумывать ответы. Если ответа нет в базе, пиши: "В базе знаний нет этой информации, я передал вопрос библиотекарю." (категория need_human).
     2. Если пользователь шутит, делает комплимент, пишет "как дела", "что делаешь", "ты краш", "пиши со смайликами" — классифицируй как "chit_chat". 
-       ❌ ЗАПРЕЩЕНО задавать встречные вопросы (НЕ ПИШИ "А как у тебя дела?", "А ты чем занимаешься?"). 
-       ✅ Отвечай коротко и по делу. Пример: "У меня всё отлично! Чем могу помочь в библиотеке? 😊"
+       ❌ ЗАПРЕЩЕНО задавать встречные вопросы. 
+       ✅ Отвечай коротко. Пример: "У меня всё отлично! Чем могу помочь в библиотеке? 😊"
     3. Вопросы про политику, науку, личные темы — это "off_topic". Ответ: "Я консультирую только по библиотеке."
-    4. Просьба найти книгу БЕЗ названия/автора — "need_clarification".
+    4. Просьба найти книгу БЕЗ названия/автора — "need_clarification". (Задай вопрос "Уточните автора и название").
     5. Просьба найти книгу С названием/автором — "need_human".
 
     ПРАВИЛА ТЕМЫ (topic):
@@ -285,7 +287,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     - 2-5 слов на РУССКОМ (до 35 символов). (Например: "Наличие книги Пушкина").
     {topics_instruction}
 
-    ФОРМАТ ОТВЕТА (без markdown):
+    ФОРМАТ ОТВЕТА (без markdown, строго по шаблону):
     КАТЕГОРИЯ: [категория]
     ТЕМА: [суть, если применимо, иначе пусто]
     ОТВЕТ: [ответ]
@@ -321,11 +323,11 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await add_history(user_id, "assistant", answer)
 
-    # ИСПРАВЛЕНИЕ: Добавляем в топ и уточнения тоже
+    # ИСПРАВЛЕНИЕ 1: Добавляем в топ и уточнения тоже
     if category in ["library_question", "need_human", "need_clarification"] and topic: 
         update_popular_queries(topic)
 
-    if need_clar:
+    if need_clar and category == "need_clarification":
         await message.answer(answer + "\n\n" + clar_q)
         await state.update_data(original_request=user_text, case_id=case_id)
         await state.set_state(BotStates.waiting_clarification)
@@ -337,8 +339,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         await message.answer(answer)
         await send_to_librarian(user_id, user_text, user_text, case_id)
     else:
-        # ИСПРАВЛЕНИЕ: Агрессивно вычищаем "ОТВЕТ:" из финального текста
-        answer = re.sub(r'(?i)ОТВЕТ:\s*', '', answer)
         await message.answer(answer)
 
     await send_followup(message.chat.id)
@@ -461,6 +461,14 @@ async def global_text_handler(message: types.Message, state: FSMContext):
 
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
+        # ИСПРАВЛЕНИЕ 2: Защита от застревания в уточнениях
+        # Если пользователь пишет короче 3 символов или это явный мусор/шутка, отменяем уточнение
+        if len(message.text.strip()) < 3 or message.text.lower() in ["что делаешь?", "как дела?", "привет", "лол"]:
+            await state.set_state(BotStates.user_chat)
+            await message.answer("Похоже, вы передумали искать книгу. Возвращаемся в обычный режим.")
+            await send_followup(message.chat.id)
+            return
+
         data = await state.get_data()
         await message.answer("✅ Спасибо! Передаю ваш запрос библиотекарю с уточнениями.")
         await send_to_librarian(user_id, data.get("original_request", ""), message.text, data.get("case_id", ""))
