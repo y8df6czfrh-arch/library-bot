@@ -5,7 +5,6 @@ import uuid
 import os
 import time
 import re
-import difflib
 from os import getenv
 from dotenv import load_dotenv
 
@@ -44,6 +43,8 @@ db_is_loaded = False
 user_popular_cache = {} 
 
 PROFANITY_REGEX = re.compile(r'(?i)\b(ху[йяе]|пизд|бля[дт]|залуп|мудак|мудил|пидор|шлюх|дроч|гандон|сучар|сукин|манда|вагин|жоп[аыу]|г[ао]вн|срак)\b')
+# Фильтр для бессмысленного спама
+SPAM_REGEX = re.compile(r'(?i)^(лол|кек|ахах|хех|ахаха|лмао|рофл|азаза|ааа|эээ|ну|да|нет|\W+)$')
 
 try:
     with open("kb.json", "r", encoding="utf-8") as f:
@@ -150,11 +151,8 @@ def update_popular_queries(new_topic: str):
     if new_topic.lower() in ["стиль общения", "books take home", "смайлики"]: return
 
     pq = db_cache.setdefault("popular_queries", {})
-    if not pq: 
-        pq[new_topic] = 1
-        return
+    if not pq: pq[new_topic] = 1; return
 
-    # Ищем точное совпадение (игнорируя регистр и лишние пробелы)
     exact_match = None
     for existing in pq.keys():
         if existing.lower().strip() == new_topic.lower().strip():
@@ -164,8 +162,6 @@ def update_popular_queries(new_topic: str):
     if exact_match:
         pq[exact_match] += 1
     else:
-        # Если точного совпадения нет, добавляем как новую тему. 
-        # Мы больше не используем difflib для склейки смыслов, это делает нейросеть.
         pq[new_topic] = 1
 
 # --- 5. ВСПОМОГАТЕЛЬНЫЕ ---
@@ -202,7 +198,7 @@ async def send_to_librarian(user_id: int, original_text: str, final_text: str, c
     await save_data_to_gist()
     return True
 
-# --- 6. ЖЕЛЕЗОБЕТОННЫЙ ПАРСЕР ---
+# --- 6. ПАРСЕР ---
 def parse_llm_response(text: str):
     text = text.replace("<|constrain|>", "").replace("<|im_end|>", "").strip()
     result = {"category": "off_topic", "topic": "", "answer": "", "need_clarification": False, "clarification_question": ""}
@@ -251,6 +247,12 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     user_id = message.from_user.id
     case_id = str(uuid.uuid4())[:8]
     
+    # ЕСЛИ ЭТО МУСОР (лол, кек) - ОТВЕЧАЕМ СРАЗУ БЕЗ НЕЙРОСЕТИ
+    if SPAM_REGEX.match(user_text.strip()):
+        await message.answer("Я не совсем понял. Задайте вопрос по работе библиотеки.")
+        await send_followup(message.chat.id)
+        return
+
     status_msg = await message.answer("⏳ Нейросеть обрабатывает запрос... (0 сек.)")
     timer_task = asyncio.create_task(run_live_timer(status_msg))
 
@@ -268,19 +270,23 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     {KB_TEXT}
 
     КРИТИЧЕСКИЕ ПРАВИЛА:
-    1. Если точного ответа нет в базе, пиши: "В базе знаний нет этой информации, я передал вопрос библиотекарю." (категория need_human). 
+    1. Если ответа нет в базе, пиши: "В базе знаний нет этой информации, я передал вопрос библиотекарю." (категория need_human).
        ⚠️ ВАЖНО: Для категории need_human поле ТЕМА ВСЕГДА ДОЛЖНО БЫТЬ ПУСТЫМ.
-    2. Если пользователь шутит, пишет "как дела", "лол", "пиши со смайликами" — это "chit_chat". 
+    2. Если пользователь шутит, пишет "как дела", "ты краш", "пиши со смайликами" — это "chit_chat". 
        ❌ ЗАПРЕЩЕНО задавать встречные вопросы. 
        ✅ Отвечай коротко. Пример: "У меня всё отлично! Чем могу помочь в библиотеке? 😊"
     3. Вопросы про политику, науку, личные темы — это "off_topic". Ответ: "Я консультирую только по библиотеке."
-    4. Просьба найти книгу БЕЗ названия/автора — "need_clarification" (ТЕМА заполняется!).
-    5. Просьба найти книгу С названием/автором — "need_human" (ТЕМА ПУСТАЯ!).
+    
+    ⚠️ ПРАВИЛА ПОИСКА КНИГ (ОЧЕНЬ ВАЖНО):
+    4. Если пользователь спрашивает про наличие книги (есть ли книга, можно ли найти), но НЕ УКАЗАЛ точное название и автора — это "need_clarification". 
+       В поле УТОЧНЕНИЕ напиши: "Пожалуйста, уточните автора и точное название книги."
+       ТЕМА заполняется (например, "Наличие книги Пушкина").
+    5. Если пользователь УЖЕ указал автора и название (например, "Пушкин Война и мир"), но в базе этого нет — это "need_human" (передаем библиотекарю).
 
     ПРАВИЛА ТЕМЫ (topic):
-    - Заполняется для "library_question", "need_clarification".
+    - Заполняется для "library_question" и "need_clarification".
     - 2-5 слов на РУССКОМ (до 35 символов).
-    - ⚠️ КРИТИЧЕСКОЕ ПРАВИЛО: Посмотри на СПИСОК СУЩЕСТВУЮЩИХ ТЕМ. Если вопрос пользователя по СМЫСЛУ совпадает с одной из них (например, "Сколько лет библиотеке" и "История библиотеки"), ты ОБЯЗАН вывести ИМЕННО ТУ тему из списка. НЕ ПРИДУМЫВАЙ НОВУЮ, если есть подходящая по смыслу.
+    - ⚠️ КРИТИЧЕСКОЕ ПРАВИЛО: Если вопрос по смыслу совпадает с темой из СПИСКА СУЩЕСТВУЮЩИХ ТЕМ, используй ИМЕННО ЕЁ.
     {topics_instruction}
 
     ФОРМАТ ОТВЕТА:
@@ -319,8 +325,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await add_history(user_id, "assistant", answer)
 
-    # ИСПРАВЛЕНИЕ 1: В топ попадают ТОЛЬКО вопросы, на которые есть ответ в базе, и уточнения.
-    # need_human (вопросы, улетающие библиотекарю) больше НИКОГДА не попадут в топ.
     if category in ["library_question", "need_clarification"] and topic: 
         update_popular_queries(topic)
 
@@ -458,7 +462,7 @@ async def global_text_handler(message: types.Message, state: FSMContext):
 
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
-        if len(message.text.strip()) < 3 or message.text.lower() in ["что делаешь?", "как дела?", "привет", "лол"]:
+        if len(message.text.strip()) < 3 or SPAM_REGEX.match(message.text.strip()) or message.text.lower() in ["что делаешь?", "как дела?", "привет"]:
             await state.set_state(BotStates.user_chat)
             await message.answer("Похоже, вы передумали искать книгу. Возвращаемся в обычный режим.")
             await send_followup(message.chat.id)
