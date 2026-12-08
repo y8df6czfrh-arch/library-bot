@@ -43,7 +43,8 @@ db_cache = {}
 db_is_loaded = False 
 user_popular_cache = {} 
 
-PROFANITY_REGEX = re.compile(r'(?i)(ху[йяе]|пизд|бля[дт]|еб[аеу]|залуп|мудак|мудил|пидор|шлюх|дроч|гандон|сучар|сукин|манда|вагин|жоп[аыу]|г[ао]вн|срак)')
+# ИСПРАВЛЕННЫЙ РЕГУЛЯРНЫЙ ВЫРАЖЕНИЕ (добавлены границы слов \b, убрано "еб[аеу]")
+PROFANITY_REGEX = re.compile(r'(?i)\b(ху[йяе]|пизд|бля[дт]|залуп|мудак|мудил|пидор|шлюх|дроч|гандон|сучар|сукин|манда|вагин|жоп[аыу]|г[ао]вн|срак)\b')
 
 try:
     with open("kb.json", "r", encoding="utf-8") as f:
@@ -145,8 +146,12 @@ async def block_user(user_id: int):
 def update_popular_queries(new_topic: str):
     if not new_topic or len(new_topic) < 3: return
     new_topic = new_topic.strip().capitalize()
-    pq = db_cache.setdefault("popular_queries", {})
     
+    # Отсекаем технический мусор
+    if "ответ:" in new_topic.lower() or "тема:" in new_topic.lower(): return
+    if new_topic.lower() in ["стиль общения", "books take home", "смайлики"]: return
+
+    pq = db_cache.setdefault("popular_queries", {})
     if not pq: pq[new_topic] = 1; return
 
     existing_topics = list(pq.keys())
@@ -156,7 +161,6 @@ def update_popular_queries(new_topic: str):
         matched_topic = matches[0]
         count = pq[matched_topic]
         
-        # Если новая тема лучше, заменяем
         if len(new_topic) > len(matched_topic) and len(new_topic) <= 40:
             del pq[matched_topic]
             pq[new_topic] = count + 1
@@ -202,7 +206,7 @@ async def send_to_librarian(user_id: int, original_text: str, final_text: str, c
 # --- 6. УЛУЧШЕННЫЙ ПАРСЕР ---
 def parse_llm_response(text: str):
     text = text.replace("<|constrain|>", "").replace("<|im_end|>", "").strip()
-    result = {"category": "off_topic", "topic": "", "answer": text, "need_clarification": False, "clarification_question": ""}
+    result = {"category": "off_topic", "topic": "", "answer": "", "need_clarification": False, "clarification_question": ""}
     if not text: return result
     
     try:
@@ -221,15 +225,18 @@ def parse_llm_response(text: str):
         if top_m and top_m.group(1).strip().lower() not in ["", "нет", "пусто", "-"]: 
             result["topic"] = top_m.group(1).strip()
             
-        # Ответ (ищем от ОТВЕТ: до УТОЧНЕНИЕ: или конца строки)
-        ans_m = re.search(r'ОТВЕТ:\s*(.*?)(?=\nУТОЧНЕНИЕ:|$)', text, re.IGNORECASE | re.DOTALL)
+        # ОТВЕТ (берем всё до УТОЧНЕНИЯ или до конца)
+        ans_m = re.search(r'ОТВЕТ:\s*(.*)', text, re.IGNORECASE | re.DOTALL)
         if ans_m: 
-            result["answer"] = ans_m.group(1).strip()
+            ans_text = ans_m.group(1).strip()
+            # Отрезаем УТОЧНЕНИЕ, если оно есть в тексте
+            ans_text = re.split(r'УТОЧНЕНИЕ:', ans_text, flags=re.IGNORECASE)[0].strip()
+            result["answer"] = ans_text
         else:
-            # Если модель забыла написать ОТВЕТ:, вычищаем метаданные из текста
-            clean = re.sub(r'КАТЕГОРИЯ:.*?(?:\n|$)', '', text, flags=re.IGNORECASE)
-            clean = re.sub(r'ТЕМА:.*?(?:\n|$)', '', clean, flags=re.IGNORECASE)
-            clean = re.sub(r'УТОЧНЕНИЕ:.*?(?:\n|$)', '', clean, flags=re.IGNORECASE)
+            # Если модель забыла тег ОТВЕТ, чистим всё вручную
+            clean = re.sub(r'КАТЕГОРИЯ:\s*.*?\n', '', text, flags=re.IGNORECASE)
+            clean = re.sub(r'ТЕМА:\s*.*?\n', '', clean, flags=re.IGNORECASE)
+            clean = re.sub(r'УТОЧНЕНИЕ:\s*.*?\n', '', clean, flags=re.IGNORECASE)
             result["answer"] = clean.strip()
             
         # Уточнение
@@ -240,6 +247,7 @@ def parse_llm_response(text: str):
             
     except Exception as e: 
         print(f"DEBUG Парсер: {e}", flush=True)
+        result["answer"] = text
         
     return result
 
@@ -266,14 +274,15 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     КРИТИЧЕСКИЕ ПРАВИЛА:
     1. ЗАПРЕЩЕНО выдумывать ответы или использовать знания вне БАЗЫ ЗНАНИЙ. Если точного ответа нет, пиши: "В базе знаний нет этой информации, я передал вопрос библиотекарю." (категория need_human).
-    2. Шуточные или нелогичные вопросы (например, "Можно ли спать в библиотеке?") классифицируй как "chit_chat" или "off_topic". НЕ ОТПРАВЛЯЙ их библиотекарю.
-    3. Если вопрос политика/наука — это "off_topic". Ответ: "Я консультирую только по библиотеке."
+    2. Шуточные вопросы, комплименты ("ты краш", "как дела", "что делаешь", "пиши со смайликами", "лол") — классифицируй как "chit_chat". Отвечай дружелюбно. НЕ ОТПРАВЛЯЙ их библиотекарю.
+    3. Если вопрос политика/наука/личное — это "off_topic". Ответ: "Я консультирую только по библиотеке."
     4. Просьба найти книгу БЕЗ названия — "need_clarification".
     5. Просьба найти книгу С названием — "need_human".
 
     ПРАВИЛА ТЕМЫ (topic):
     - ТОЛЬКО для "library_question" и "need_human".
     - 2-5 слов на РУССКОМ (до 35 символов).
+    - Не пиши в ТЕМУ слово "ОТВЕТ".
     {topics_instruction}
 
     ФОРМАТ ОТВЕТА (без markdown, без лишнего текста):
@@ -288,7 +297,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         response = await client.chat.completions.create(
             model=MODEL_NAME,
             messages=[{"role": "system", "content": sys_prompt}] + history,
-            temperature=0.1 # Снизили температуру, чтобы модель меньше фантазировала
+            temperature=0.1
         )
         raw_content = response.choices[0].message.content.strip()
     except Exception as e:
@@ -312,7 +321,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await add_history(user_id, "assistant", answer)
 
-    # ТОП обновляется ТОЛЬКО если это реальный ответ по базе знаний, а не эскалация
+    # ТОП обновляется ТОЛЬКО если это вопрос по библиотеке
     if category == "library_question" and topic: 
         update_popular_queries(topic)
 
@@ -323,12 +332,13 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         return 
 
     if category == "need_human":
-        # Проверяем, не написал ли уже ИИ фразу про передачу
         if "передал" not in answer.lower() and "библиотекарю" not in answer.lower():
             answer += "\n\n👨‍💻 Я передал ваш вопрос библиотекарю."
         await message.answer(answer)
         await send_to_librarian(user_id, user_text, user_text, case_id)
     else:
+        # Если бот в ответе пишет "ОТВЕТ: " в самом тексте, вырезаем это
+        answer = re.sub(r'^ОТВЕТ:\s*', '', answer, flags=re.IGNORECASE)
         await message.answer(answer)
 
     await send_followup(message.chat.id)
@@ -443,6 +453,7 @@ async def global_text_handler(message: types.Message, state: FSMContext):
         
     if await is_user_blocked(user_id): await message.answer("⛔ Вы были заблокированы за нарушение правил общения."); return
 
+    # Проверка мата с границами слов
     if PROFANITY_REGEX.search(message.text):
         warnings = await add_warning(user_id)
         if warnings >= 3: await block_user(user_id); await message.answer("🚫 **Вы заблокированы навсегда.** Причина: нецензурная лексика.")
