@@ -152,7 +152,9 @@ async def block_user(user_id: int):
 # --- 4. СКРЫТАЯ БИБЛИОТЕКА (ТОП) ---
 def update_popular_queries(new_topic: str):
     if not new_topic or len(new_topic) < 3: return
-    new_topic = new_topic.strip().capitalize()
+    
+    # УБРАЛИ .capitalize()! Теперь регистр и кавычки сохраняются как есть.
+    new_topic = new_topic.strip() 
     
     blacklist = ["ответ:", "тема:", "library_question", "need_human", "need_clarification", "chit_chat", "off_topic", "стиль общения", "books take home", "смайлики"]
     if any(bad_word in new_topic.lower() for bad_word in blacklist): return
@@ -160,14 +162,12 @@ def update_popular_queries(new_topic: str):
     pq = db_cache.setdefault("popular_queries", {})
     if not pq: pq[new_topic] = 1; return
 
-    # 1. Ищем точное совпадение
     exact_match = None
     for existing in pq.keys():
         if existing.lower().strip() == new_topic.lower().strip():
             exact_match = existing
             break
 
-    # 2. Если точного нет, ищем похожее на 85% (защита от "Выдача книг" и "Выдача книги")
     if not exact_match:
         matches = difflib.get_close_matches(new_topic, list(pq.keys()), n=1, cutoff=0.85)
         if matches:
@@ -301,8 +301,9 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     ПРАВИЛА ТЕМЫ (topic):
     - Заполняется для "library_question" и "need_clarification".
-    - 2-5 слов на РУССКОМ (до 35 символов).
+    - 2-5 слов на РУССКОМ (до 40 символов).
     - Для "library_question" ОБЯЗАТЕЛЬНО придумай краткую тему (например: "Выдача книг", "Режим работы", "Запись в библиотеку").
+    - ⚠️ Если тема связана с поиском конкретной книги, оформляй её красиво, используя кавычки для названия и правильные инициалы. Пример: Поиск: "Война и мир" Л.Н.Толстой.
     - ⚠️ КРИТИЧЕСКОЕ ПРАВИЛО: Если вопрос по смыслу совпадает с темой из СПИСКА, используй ИМЕННО ЕЁ. Никогда не пиши в ТЕМУ слова "library_question" и т.д.
     {topics_instruction}
 
@@ -342,7 +343,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await add_history(user_id, "assistant", answer)
 
-    # ИСПРАВЛЕНИЕ: Если это вопрос по библиотеке или запрос на уточнение - добавляем в топ
     if category in ["library_question", "need_clarification"] and topic: 
         update_popular_queries(topic)
 
@@ -438,7 +438,7 @@ async def show_popular_queries(callback: types.CallbackQuery, state: FSMContext)
 
     builder = InlineKeyboardBuilder()
     for i, (query, count) in enumerate(top_queries):
-        btn_text = query[:32] + "..." if len(query) > 35 else query
+        btn_text = query[:35] + "..." if len(query) > 38 else query
         builder.button(text=f"{btn_text} ({count})", callback_data=f"pop_{i}")
     builder.adjust(1)
     await callback.message.answer("🔥 **Самые частые вопросы:**", reply_markup=builder.as_markup())
@@ -492,8 +492,11 @@ async def global_text_handler(message: types.Message, state: FSMContext):
         data = await state.get_data()
         original_request = data.get("original_request", "")
         
-        # ИСПРАВЛЕНИЕ: Когда пользователь уточнил книгу, добавляем ЕЁ в топ!
-        new_topic = f"Поиск: {message.text.strip()[:25].capitalize()}"
+        # ИСПРАВЛЕНИЕ: Сохраняем в топ ровно то, что написал пользователь (без .capitalize())
+        clean_book_name = message.text.strip()
+        if len(clean_book_name) > 40: clean_book_name = clean_book_name[:37] + "..."
+        
+        new_topic = f"Поиск: {clean_book_name}"
         update_popular_queries(new_topic)
 
         await message.answer("✅ Спасибо! Передаю ваш запрос библиотекарю с уточнениями.")
