@@ -43,8 +43,17 @@ db_is_loaded = False
 user_popular_cache = {} 
 
 PROFANITY_REGEX = re.compile(r'(?i)\b(ху[йяе]|пизд|бля[дт]|залуп|мудак|мудил|пидор|шлюх|дроч|гандон|сучар|сукин|манда|вагин|жоп[аыу]|г[ао]вн|срак)\b')
-# Обновленный фильтр спама (добавили олол, пук и т.д.)
 SPAM_REGEX = re.compile(r'(?i)^(лол|кек|ахах|хех|ахаха|лмао|рофл|азаза|ааа|эээ|ну|да|нет|пук|олол|\W+)$')
+
+# --- УМНАЯ ПРОВЕРКА НА БЕССМЫСЛИЦУ ---
+def is_gibberish(text: str) -> bool:
+    text = text.strip().lower()
+    if len(text) < 3: return True
+    # Если нет ни одной гласной буквы - это бред
+    if not re.search(r'[аеёиоуыэюяaeiouy]', text): return True
+    # Если 4 и более согласных подряд - это бред (например, "АТВАРЬЮЛВ")
+    if re.search(r'[бвгджзйклмнпрстфхцчшщbcdfghjklmnpqrstvwxz]{4,}', text): return True
+    return False
 
 try:
     with open("kb.json", "r", encoding="utf-8") as f:
@@ -147,8 +156,9 @@ def update_popular_queries(new_topic: str):
     if not new_topic or len(new_topic) < 3: return
     new_topic = new_topic.strip().capitalize()
     
-    if "ответ:" in new_topic.lower() or "тема:" in new_topic.lower(): return
-    if new_topic.lower() in ["стиль общения", "books take home", "смайлики"]: return
+    # Расширенный черный список
+    blacklist = ["ответ:", "тема:", "library_question", "need_human", "need_clarification", "chit_chat", "off_topic", "стиль общения", "books take home", "смайлики"]
+    if any(bad_word in new_topic.lower() for bad_word in blacklist): return
 
     pq = db_cache.setdefault("popular_queries", {})
     if not pq: pq[new_topic] = 1; return
@@ -247,8 +257,8 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     user_id = message.from_user.id
     case_id = str(uuid.uuid4())[:8]
     
-    # ФИЛЬТР СПАМА
-    if SPAM_REGEX.match(user_text.strip()):
+    # ПРОВЕРКА НА СПАМ И БЕССМЫСЛИЦУ ДО ОТПРАВКИ В НЕЙРОСЕТЬ
+    if SPAM_REGEX.match(user_text.strip()) or is_gibberish(user_text):
         await message.answer("Я не совсем понял. Задайте вопрос по работе библиотеки.")
         await send_followup(message.chat.id)
         return
@@ -273,22 +283,22 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     1. Если ответа нет в базе, пиши: "В базе знаний нет этой информации, я передал вопрос библиотекарю." (категория need_human).
        ⚠️ ВАЖНО: Для категории need_human поле ТЕМА ВСЕГДА ДОЛЖНО БЫТЬ ПУСТЫМ.
     2. ПРАВИЛА CHIT_CHAT:
-       - Если пользователь пишет "Привет", "Здравствуйте" -> отвечай: "Привет! Чем я могу помочь вам в библиотеке?"
-       - Если пользователь пишет "Как дела" -> отвечай: "У меня всё отлично! Чем могу помочь?"
-       - Если пишет "Ты краш" или просит смайлики -> отвечай дружелюбно.
-       ❌ ЗАПРЕЩЕНО задавать встречные вопросы (не спрашивай "А как у тебя дела?").
-    3. Вопросы про политику, науку, личные темы — это "off_topic". Ответ: "Я консультирую только по библиотеке."
+       - "Привет" -> "Привет! Чем я могу помочь вам в библиотеке?"
+       - "Как дела" -> "У меня всё отлично! Чем могу помочь?"
+       ❌ ЗАПРЕЩЕНО задавать встречные вопросы.
+    3. Политика, наука, личные темы — "off_topic". Ответ: "Я консультирую только по библиотеке."
+    4. Если текст выглядит как бессмыслица (набор букв без смысла), пиши категорию "chit_chat" и ответ: "Я вас не понял. Задайте вопрос по работе библиотеки."
     
     ⚠️ ПРАВИЛА ПОИСКА КНИГ:
-    4. Если пользователь спрашивает про наличие книги, но НЕ УКАЗАЛ точное название и автора — это "need_clarification". 
+    5. Пользователь спрашивает про наличие книги, но НЕ УКАЗАЛ точное название и автора — это "need_clarification". 
        В поле УТОЧНЕНИЕ напиши: "Пожалуйста, уточните автора и точное название книги."
        В поле ОТВЕТ напиши: "Я могу помочь вам с поиском."
-    5. Если пользователь УЖЕ указал автора и название, но в базе этого нет — это "need_human" (передаем библиотекарю).
+    6. Пользователь УЖЕ указал автора и название, но в базе нет — это "need_human".
 
     ПРАВИЛА ТЕМЫ (topic):
     - Заполняется для "library_question" и "need_clarification".
     - 2-5 слов на РУССКОМ (до 35 символов).
-    - ⚠️ КРИТИЧЕСКОЕ ПРАВИЛО: Если вопрос по смыслу совпадает с темой из СПИСКА СУЩЕСТВУЮЩИХ ТЕМ, используй ИМЕННО ЕЁ.
+    - ⚠️ КРИТИЧЕСКОЕ ПРАВИЛО: Если вопрос по смыслу совпадает с темой из СПИСКА, используй ИМЕННО ЕЁ. Никогда не пиши в ТЕМУ слова "library_question" и т.д.
     {topics_instruction}
 
     ФОРМАТ ОТВЕТА:
@@ -331,7 +341,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         update_popular_queries(topic)
 
     if need_clar and category == "need_clarification":
-        # ЗАЩИТА ОТ ДУБЛИРОВАНИЯ: если ответ и уточнение одинаковые, отправляем только уточнение
         if answer.strip().lower() == clar_q.strip().lower():
             await message.answer(clar_q)
         else:
@@ -472,10 +481,10 @@ async def global_text_handler(message: types.Message, state: FSMContext):
 
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
-        # Если пользователь пишет "пук", "лол" или короче 3 символов - отменяем
-        if len(message.text.strip()) < 3 or SPAM_REGEX.match(message.text.strip()):
+        # УМНАЯ ЗАЩИТА ОТ БРЕДА В УТОЧНЕНИЯХ
+        if is_gibberish(message.text):
             await state.set_state(BotStates.user_chat)
-            await message.answer("Похоже, вы передумали искать книгу. Возвращаемся в обычный режим.")
+            await message.answer("Похоже, вы ввели бессмыслицу. Возвращаемся в обычный режим.")
             await send_followup(message.chat.id)
             return
 
