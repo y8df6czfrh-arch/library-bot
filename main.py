@@ -430,7 +430,7 @@ async def call_lib(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.edit_reply_markup(reply_markup=None)
 
 # --- 9. ИНЛАЙН-РЕЖИМ ---
-@dp.inline_handler()
+@dp.inline_query()
 async def inline_handler(query: InlineQuery):
     text = query.query.strip()
     if not text: return
