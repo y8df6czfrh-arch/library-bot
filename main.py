@@ -16,7 +16,10 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from aiogram.types import InlineQuery, InlineQueryResultArticle, InputTextMessageContent
+from aiogram.types import (
+    InlineQuery, InlineQueryResultArticle, InputTextMessageContent, 
+    InlineKeyboardMarkup, InlineKeyboardButton
+)
 from openai import AsyncOpenAI
 from aiohttp import web
 
@@ -33,7 +36,6 @@ client = AsyncOpenAI(
 )
 
 MODEL_NAME = "openai/gpt-oss-20b" 
-
 LIBRARIAN_PASS = getenv("LIBRARIAN_PASSWORD", "admin123")
 GITHUB_TOKEN = getenv("GITHUB_TOKEN")
 GIST_ID = getenv("GIST_ID")
@@ -43,7 +45,9 @@ RENDER_URL = getenv("RENDER_EXTERNAL_URL")
 db_cache = {}
 db_is_loaded = False 
 user_popular_cache = {} 
+BOT_USERNAME = "" # Заполним при старте
 
+# Регулярки
 PROFANITY_REGEX = re.compile(r'(?i)\b(ху[йяе]|пизд|бля[дт]|залуп|мудак|мудил|пидор|шлюх|дроч|гандон|сучар|сукин|манда|вагин|жоп[аыу]|г[ао]вн|срак)\b')
 SPAM_REGEX = re.compile(r'(?i)^(лол|кек|ахах|хех|ахаха|лмао|рофл|азаза|ааа|эээ|ну|да|нет|пук|олол|\W+)$')
 
@@ -62,12 +66,10 @@ except Exception as e:
     logging.error(f"Ошибка загрузки kb.json: {e}")
     BASE_KB = []
 
-# Глобальные переменные для кэша базы знаний
 KB_LIST = []
 KB_TEXT = ""
 
 def rebuild_kb():
-    """Объединяет базовую и кастомную базу, обновляет текст и список для кэша."""
     global KB_LIST, KB_TEXT
     custom_kb = db_cache.get("custom_kb", [])
     full_kb = BASE_KB + custom_kb
@@ -164,19 +166,18 @@ async def add_warning(user_id: int) -> int:
 async def block_user(user_id: int):
     if user_id not in db_cache.setdefault("blocked", []): db_cache["blocked"].append(user_id)
 
-def check_smart_cache(user_text: str):
-    """Ищет ответ в базе знаний без обращения к нейросети."""
+def check_smart_cache(user_text: str, cutoff=0.6):
     if not KB_LIST: return None
-    user_text = user_text.strip().lower()
+    clean_text = re.sub(r'[^\w\s]', '', user_text.strip().lower())
+    clean_kb = [re.sub(r'[^\w\s]', '', q) for q in KB_LIST]
     
-    # Ищем схожесть среди вопросов в kb.json
-    matches = difflib.get_close_matches(user_text, KB_LIST, n=1, cutoff=0.85)
+    matches = difflib.get_close_matches(clean_text, clean_kb, n=1, cutoff=cutoff)
     if matches:
         matched_q = matches[0]
         custom_kb = db_cache.get("custom_kb", [])
         full_kb = BASE_KB + custom_kb
         for item in full_kb:
-            if item['question'].strip().lower() == matched_q:
+            if re.sub(r'[^\w\s]', '', item['question'].strip().lower()) == matched_q:
                 return item['answer']
     return None
 
@@ -236,7 +237,6 @@ async def send_to_librarian(user_id: int, original_text: str, final_text: str, c
         await bot.send_message(user_id, "(Сейчас нет библиотекарей онлайн).")
         return False
     
-    # Получаем контекст (последние 3 сообщения)
     history = await get_history(user_id)
     context_text = "\n".join([f"{'Студент' if m['role']=='user' else 'Бот'}: {m['content']}" for m in history[-3:]])
     
@@ -305,7 +305,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         await send_followup(message.chat.id)
         return
 
-    # УМНОЕ КЭШИРОВАНИЕ (Экономия лимитов)
     cached_answer = check_smart_cache(user_text)
     if cached_answer:
         await message.answer(cached_answer, reply_markup=get_feedback_keyboard(case_id))
@@ -358,7 +357,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         )
         raw_content = response.choices[0].message.content.strip()
     except Exception as e:
-        print(f"🚨 DEBUG: КРИТИЧЕСКАЯ ОШИБКА API GROQ: {repr(e)}", flush=True)
+        print(f"🚨 DEBUG: ОШИБКА API GROQ: {repr(e)}", flush=True)
 
     timer_task.cancel()
     try: await status_msg.delete()
@@ -395,7 +394,52 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await send_followup(message.chat.id)
 
-# --- 8. ХЭНДЛЕРЫ КНОПОК ОЦЕНКИ И ВЫЗОВА ---
+# --- 8. ИНЛАЙН-РЕЖИМ ---
+@dp.inline_query()
+async def inline_handler(query: InlineQuery):
+    text = query.query.strip()
+    if not text: return
+    
+    cached_answer = check_smart_cache(text)
+    results = []
+    
+    if cached_answer:
+        results.append(
+            InlineQueryResultArticle(
+                id="1",
+                title=f"✅ Ответ на: {text[:20]}...",
+                description=cached_answer[:50] + "...",
+                input_message_content=InputTextMessageContent(
+                    message_text=f"❓ {text}\n\n💡 {cached_answer}"
+                )
+            )
+        )
+    else:
+        # Если ответа нет, создаем кнопку для перехода в бота
+        bot_link = f"https://t.me/{BOT_USERNAME}?start=inline"
+        results.append(
+            InlineQueryResultArticle(
+                id="2",
+                title="🤖 Задать вопрос боту",
+                description="Нажмите, чтобы открыть чат с ботом",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="Открыть бота", url=bot_link)]
+                ]),
+                input_message_content=InputTextMessageContent(
+                    message_text=f"Вопрос: {text}"
+                )
+            )
+        )
+    
+    # Кнопка над списком результатов
+    await query.answer(
+        results, 
+        cache_time=5, 
+        switch_pm_text="🤖 Задать вопрос в боте", 
+        switch_pm_parameter="inline"
+    )
+
+# --- 9. ХЭНДЛЕРЫ КНОПОК ---
 @dp.callback_query(F.data.startswith("fb_good_"))
 async def fb_good(callback: types.CallbackQuery):
     await callback.answer("Спасибо за оценку! 😊")
@@ -404,9 +448,7 @@ async def fb_good(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("fb_bad_"))
 async def fb_bad(callback: types.CallbackQuery):
     case_id = callback.data.split("_")[2]
-    # Сохраняем в список плохих ответов
     bad_ratings = db_cache.setdefault("bad_ratings", {})
-    # Находим последний вопрос пользователя
     user_hist = db_cache.get("histories", {}).get(str(callback.from_user.id), [])
     last_user_msg = next((m["content"] for m in reversed(user_hist) if m["role"] == "user"), "Неизвестный вопрос")
     bad_ratings[case_id] = last_user_msg
@@ -420,7 +462,6 @@ async def call_lib(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
     user_id = callback.from_user.id
     
-    # Берем последний вопрос
     user_hist = db_cache.get("histories", {}).get(str(user_id), [])
     last_q = next((m["content"] for m in reversed(user_hist) if m["role"] == "user"), "Без вопроса")
     
@@ -428,40 +469,6 @@ async def call_lib(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer("✅ Я передал ваш последний вопрос библиотекарю. Ожидайте ответа.")
     await send_to_librarian(user_id, last_q, last_q, case_id)
     await callback.message.edit_reply_markup(reply_markup=None)
-
-# --- 9. ИНЛАЙН-РЕЖИМ ---
-@dp.inline_query()
-async def inline_handler(query: InlineQuery):
-    text = query.query.strip()
-    if not text: return
-    
-    # Ищем только в кэше (мгновенный ответ)
-    cached_answer = check_smart_cache(text)
-    
-    results = []
-    if cached_answer:
-        results.append(
-            InlineQueryResultArticle(
-                id="1",
-                title=f"Ответ на: {text[:20]}...",
-                description=cached_answer[:50] + "...",
-                input_message_content=InputTextMessageContent(
-                    message_text=f"❓ {text}\n\n💡 {cached_answer}"
-                )
-            )
-        )
-    else:
-        results.append(
-            InlineQueryResultArticle(
-                id="2",
-                title="Задать вопрос в боте",
-                description="Нажмите, чтобы перейти в бот и получить ответ с помощью ИИ",
-                input_message_content=InputTextMessageContent(
-                    message_text="Я хочу задать вопрос библиотекарю."
-                )
-            )
-        )
-    await query.answer(results, cache_time=5)
 
 # --- 10. АДМИН-КОМАНДЫ ---
 @dp.message(Command("report"))
@@ -475,7 +482,7 @@ async def cmd_report(message: types.Message):
     top_3 = sorted(pq.items(), key=lambda x: x[1], reverse=True)[:3]
     top_str = "\n".join([f"- {q[0]} ({q[1]})" for q in top_3])
     
-    report = f"📊 **Сводка за сегодня:**\n👥 Пользователей: {users_count}\n❓ Вопросов в топе: {len(pq)}\n🚨 Активных эскалаций: {esc_count}\n\n🔥 **Топ-3:**\n{top_str}"
+    report = f"📊 **Сводка:**\n👥 Пользователей: {users_count}\n❓ Вопросов в топе: {len(pq)}\n🚨 Активных эскалаций: {esc_count}\n\n🔥 **Топ-3:**\n{top_str}"
     await message.answer(report)
 
 @dp.message(Command("send"))
@@ -488,11 +495,8 @@ async def cmd_send(message: types.Message):
         await message.answer("⚠️ Формат: `/send 123456789 Текст сообщения`")
         return
     
-    target_id = parts[1]
-    text = parts[2]
-    
     try:
-        await bot.send_message(int(target_id), f"✉️ **Сообщение от библиотекаря:**\n\n{text}")
+        await bot.send_message(int(parts[1]), f"✉️ **Сообщение от библиотекаря:**\n\n{parts[2]}")
         await message.answer("✅ Отправлено!")
     except Exception as e:
         await message.answer(f"❌ Ошибка: {e}")
@@ -513,7 +517,7 @@ async def cmd_add_kb(message: types.Message):
     custom_kb = db_cache.setdefault("custom_kb", [])
     custom_kb.append({"question": q, "answer": a})
     
-    rebuild_kb() # Обновляем кэш
+    rebuild_kb()
     await save_data_to_gist()
     await message.answer(f"✅ Добавлено в базу знаний!\n\nВ: {q}\nО: {a}")
 
@@ -528,11 +532,11 @@ async def cmd_bad_answers(message: types.Message):
         return
         
     text = "👎 **Вопросы с плохими ответами (требуют внимания):**\n\n"
-    for case_id, question in list(bad.items())[-10:]: # Показываем последние 10
+    for case_id, question in list(bad.items())[-10:]:
         text += f"- {question}\n"
     await message.answer(text)
 
-# --- 11. ОСТАЛЬНЫЕ ХЭНДЛЕРЫ (СТАРТ, РОЛИ И Т.Д.) ---
+# --- 11. ОСТАЛЬНЫЕ ХЭНДЛЕРЫ ---
 @dp.message(Command("reset"))
 async def cmd_reset(message: types.Message, state: FSMContext):
     await clear_history(message.from_user.id); await state.clear()
@@ -647,7 +651,7 @@ async def global_text_handler(message: types.Message, state: FSMContext):
                     del db_cache["escalations"][key]
                     await save_data_to_gist()
             except Exception as e: await message.answer(f"❌ Ошибка отправки: {e}")
-        else: await message.answer("❌ Связь потеряна (или вы ответили не на то сообщение).")
+        else: await message.answer("❌ Связь потеряна.")
         return
         
     if await is_user_blocked(user_id): await message.answer("⛔ Вы были заблокированы за нарушение правил."); return
@@ -698,8 +702,15 @@ async def start_web_server():
     site = web.TCPSite(runner, '0.0.0.0', port); await site.start()
 
 async def main():
+    global BOT_USERNAME
     logging.basicConfig(level=logging.INFO)
     print("=== БОТ ЗАПУЩЕН ===", flush=True)
+    
+    # Получаем имя пользователя бота для инлайн-режима
+    bot_info = await bot.get_me()
+    BOT_USERNAME = bot_info.username
+    print(f"--> Username бота: @{BOT_USERNAME}", flush=True)
+    
     await load_data_from_gist()
     asyncio.create_task(auto_save_loop()); asyncio.create_task(keep_alive_loop())
     asyncio.create_task(notify_users_on_startup())
