@@ -146,26 +146,26 @@ def update_popular_queries(new_topic: str):
     if not new_topic or len(new_topic) < 3: return
     new_topic = new_topic.strip().capitalize()
     
-    # Отсекаем технический мусор
     if "ответ:" in new_topic.lower() or "тема:" in new_topic.lower(): return
     if new_topic.lower() in ["стиль общения", "books take home", "смайлики"]: return
 
     pq = db_cache.setdefault("popular_queries", {})
-    if not pq: pq[new_topic] = 1; return
+    if not pq: 
+        pq[new_topic] = 1
+        return
 
-    existing_topics = list(pq.keys())
-    matches = difflib.get_close_matches(new_topic, existing_topics, n=1, cutoff=0.6)
+    # Ищем точное совпадение (игнорируя регистр и лишние пробелы)
+    exact_match = None
+    for existing in pq.keys():
+        if existing.lower().strip() == new_topic.lower().strip():
+            exact_match = existing
+            break
 
-    if matches:
-        matched_topic = matches[0]
-        count = pq[matched_topic]
-        
-        if len(new_topic) > len(matched_topic) and len(new_topic) <= 40:
-            del pq[matched_topic]
-            pq[new_topic] = count + 1
-        else:
-            pq[matched_topic] = count + 1
+    if exact_match:
+        pq[exact_match] += 1
     else:
+        # Если точного совпадения нет, добавляем как новую тему. 
+        # Мы больше не используем difflib для склейки смыслов, это делает нейросеть.
         pq[new_topic] = 1
 
 # --- 5. ВСПОМОГАТЕЛЬНЫЕ ---
@@ -209,7 +209,6 @@ def parse_llm_response(text: str):
     if not text: return result
     
     try:
-        # Категория
         cat_m = re.search(r'КАТЕГОРИЯ:\s*([^\n]+)', text, re.IGNORECASE)
         if cat_m:
             c = cat_m.group(1).strip().lower()
@@ -219,19 +218,15 @@ def parse_llm_response(text: str):
             elif "clar" in c or "уточн" in c: result["category"] = "need_clarification"
             else: result["category"] = "off_topic"
             
-        # Тема
         top_m = re.search(r'ТЕМА:\s*([^\n]+)', text, re.IGNORECASE)
         if top_m and top_m.group(1).strip().lower() not in ["", "нет", "пусто", "-"]: 
             result["topic"] = top_m.group(1).strip()
             
-        # ОТВЕТ (Берем всё после ОТВЕТ: и до УТОЧНЕНИЕ:)
         ans_m = re.search(r'ОТВЕТ:\s*(.*)', text, re.IGNORECASE | re.DOTALL)
         if ans_m: 
             ans_text = ans_m.group(1).strip()
             ans_text = re.split(r'УТОЧНЕНИЕ:', ans_text, flags=re.IGNORECASE)[0].strip()
-            # Убиваем все оставшиеся "ОТВЕТ:" внутри текста
-            ans_text = re.sub(r'(?i)ОТВЕТ:\s*', '', ans_text)
-            ans_text = ans_text.strip(" .") # Убираем лишние точки
+            ans_text = re.sub(r'(?i)ОТВЕТ:\s*', '', ans_text).strip(" .")
             result["answer"] = ans_text
         else:
             clean = re.sub(r'КАТЕГОРИЯ:\s*.*?\n', '', text, flags=re.IGNORECASE)
@@ -240,7 +235,6 @@ def parse_llm_response(text: str):
             clean = re.sub(r'(?i)ОТВЕТ:\s*', '', clean)
             result["answer"] = clean.strip(" .")
             
-        # Уточнение
         clar_m = re.search(r'УТОЧНЕНИЕ:\s*([^\n]+)', text, re.IGNORECASE)
         if clar_m and clar_m.group(1).strip().lower() not in ["", "нет", "пусто", "-"]:
             result["need_clarification"] = True
@@ -273,21 +267,23 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     ТВОЯ БАЗА ЗНАНИЙ:
     {KB_TEXT}
 
-    КРИТИЧЕСКИЕ ПРАВИЛА (ОЧЕНЬ ВАЖНО):
-    1. ЗАПРЕЩЕНО выдумывать ответы. Если ответа нет в базе, пиши: "В базе знаний нет этой информации, я передал вопрос библиотекарю." (категория need_human).
-    2. Если пользователь шутит, делает комплимент, пишет "как дела", "что делаешь", "ты краш", "пиши со смайликами" — классифицируй как "chit_chat". 
+    КРИТИЧЕСКИЕ ПРАВИЛА:
+    1. Если точного ответа нет в базе, пиши: "В базе знаний нет этой информации, я передал вопрос библиотекарю." (категория need_human). 
+       ⚠️ ВАЖНО: Для категории need_human поле ТЕМА ВСЕГДА ДОЛЖНО БЫТЬ ПУСТЫМ.
+    2. Если пользователь шутит, пишет "как дела", "лол", "пиши со смайликами" — это "chit_chat". 
        ❌ ЗАПРЕЩЕНО задавать встречные вопросы. 
        ✅ Отвечай коротко. Пример: "У меня всё отлично! Чем могу помочь в библиотеке? 😊"
     3. Вопросы про политику, науку, личные темы — это "off_topic". Ответ: "Я консультирую только по библиотеке."
-    4. Просьба найти книгу БЕЗ названия/автора — "need_clarification". (Задай вопрос "Уточните автора и название").
-    5. Просьба найти книгу С названием/автором — "need_human".
+    4. Просьба найти книгу БЕЗ названия/автора — "need_clarification" (ТЕМА заполняется!).
+    5. Просьба найти книгу С названием/автором — "need_human" (ТЕМА ПУСТАЯ!).
 
     ПРАВИЛА ТЕМЫ (topic):
-    - Заполняется для "library_question", "need_human" И "need_clarification".
-    - 2-5 слов на РУССКОМ (до 35 символов). (Например: "Наличие книги Пушкина").
+    - Заполняется для "library_question", "need_clarification".
+    - 2-5 слов на РУССКОМ (до 35 символов).
+    - ⚠️ КРИТИЧЕСКОЕ ПРАВИЛО: Посмотри на СПИСОК СУЩЕСТВУЮЩИХ ТЕМ. Если вопрос пользователя по СМЫСЛУ совпадает с одной из них (например, "Сколько лет библиотеке" и "История библиотеки"), ты ОБЯЗАН вывести ИМЕННО ТУ тему из списка. НЕ ПРИДУМЫВАЙ НОВУЮ, если есть подходящая по смыслу.
     {topics_instruction}
 
-    ФОРМАТ ОТВЕТА (без markdown, строго по шаблону):
+    ФОРМАТ ОТВЕТА:
     КАТЕГОРИЯ: [категория]
     ТЕМА: [суть, если применимо, иначе пусто]
     ОТВЕТ: [ответ]
@@ -323,8 +319,9 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await add_history(user_id, "assistant", answer)
 
-    # ИСПРАВЛЕНИЕ 1: Добавляем в топ и уточнения тоже
-    if category in ["library_question", "need_human", "need_clarification"] and topic: 
+    # ИСПРАВЛЕНИЕ 1: В топ попадают ТОЛЬКО вопросы, на которые есть ответ в базе, и уточнения.
+    # need_human (вопросы, улетающие библиотекарю) больше НИКОГДА не попадут в топ.
+    if category in ["library_question", "need_clarification"] and topic: 
         update_popular_queries(topic)
 
     if need_clar and category == "need_clarification":
@@ -461,8 +458,6 @@ async def global_text_handler(message: types.Message, state: FSMContext):
 
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
-        # ИСПРАВЛЕНИЕ 2: Защита от застревания в уточнениях
-        # Если пользователь пишет короче 3 символов или это явный мусор/шутка, отменяем уточнение
         if len(message.text.strip()) < 3 or message.text.lower() in ["что делаешь?", "как дела?", "привет", "лол"]:
             await state.set_state(BotStates.user_chat)
             await message.answer("Похоже, вы передумали искать книгу. Возвращаемся в обычный режим.")
