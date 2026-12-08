@@ -485,12 +485,44 @@ async def start_web_server():
     site = web.TCPSite(runner, '0.0.0.0', port); await site.start()
     print(f"--> Веб-сервер запущен на порту {port}", flush=True)
 
+# --- УВЕДОМЛЕНИЕ ОБ ОБНОВЛЕНИИ ---
+async def notify_users_on_startup():
+    # Ждем 5 секунд, чтобы бот точно запустился и был готов отправлять сообщения
+    await asyncio.sleep(5) 
+    
+    # Получаем список всех ID из базы данных
+    user_ids = [int(uid) for uid in db_cache.get("users", {}).keys()]
+    
+    if not user_ids:
+        print("--> Нет пользователей для уведомления.", flush=True)
+        return
+        
+    print(f"--> Отправка уведомления об обновлении {len(user_ids)} пользователям...", flush=True)
+    text = "🚀 **Чат-бот обновлён до актуальной версии!**\nТеперь я работаю ещё лучше. Задайте ваш вопрос или нажмите /start."
+    
+    for user_id in user_ids:
+        try:
+            await bot.send_message(chat_id=user_id, text=text, parse_mode="Markdown")
+            # Небольшая пауза, чтобы не превысить лимиты Telegram (не более 30 сообщений в секунду)
+            await asyncio.sleep(0.05) 
+        except Exception as e:
+            # Если пользователь заблокировал бота, мы просто игнорируем ошибку и идем дальше
+            pass
+            
+    print("--> Уведомления отправлены.", flush=True)
+    
 async def main():
     logging.basicConfig(level=logging.INFO)
     print("=== БОТ ЗАПУЩЕН ===", flush=True)
     await load_data_from_gist()
-    asyncio.create_task(auto_save_loop()); asyncio.create_task(keep_alive_loop())
-    await start_web_server(); await dp.start_polling(bot)
+    
+    # Запускаем фоновые задачи
+    asyncio.create_task(auto_save_loop())
+    asyncio.create_task(keep_alive_loop())
+    asyncio.create_task(notify_users_on_startup()) # <--- ДОБАВЛЕНА ЭТА СТРОКА
+    
+    await start_web_server()
+    await dp.start_polling(bot)
 
 if __name__ == "__main__":
     asyncio.run(main())
