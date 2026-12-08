@@ -506,6 +506,37 @@ async def global_text_handler(message: types.Message, state: FSMContext):
 
     await process_user_query(message, message.text, state)
 
+# --- ОБРАБОТКА СТИКЕРОВ И ДРУГИХ МЕДИА ОТ БИБЛИОТЕКАРЯ ---
+@dp.message(F.sticker | F.photo | F.animation | F.voice | F.video)
+async def handle_librarian_media(message: types.Message, state: FSMContext):
+    user_id = message.from_user.id
+    role = await get_user_role(user_id)
+    
+    # Если это не библиотекарь - игнорируем (пусть бот отвечает стандартно на текст)
+    if role != 'librarian':
+        return
+        
+    if not message.reply_to_message:
+        await message.answer("⚠️ Чтобы ответить, зажмите сообщение с вопросом и выберите 'Ответ' (Reply).")
+        return
+        
+    key = f"{user_id}:{message.reply_to_message.message_id}"
+    target_id = db_cache.get("escalations", {}).get(key)
+    
+    if target_id:
+        try:
+            # Копируем именно то, что отправил библиотекарь (стикер, фото и т.д.)
+            await message.copy_to(chat_id=target_id)
+            await message.answer("✅ Отправлено студенту!")
+            
+            if key in db_cache["escalations"]:
+                del db_cache["escalations"][key]
+                await save_data_to_gist()
+        except Exception as e:
+            await message.answer(f"❌ Ошибка отправки: {e}")
+    else:
+        await message.answer("❌ Связь с вопросом потеряна.")
+        
 # --- УВЕДОМЛЕНИЕ ОБ ОБНОВЛЕНИИ ---
 async def notify_users_on_startup():
     await asyncio.sleep(5) 
