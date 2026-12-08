@@ -43,7 +43,6 @@ db_cache = {}
 db_is_loaded = False 
 user_popular_cache = {} 
 
-# ИСПРАВЛЕННЫЙ РЕГУЛЯРНЫЙ ВЫРАЖЕНИЕ (добавлены границы слов \b, убрано "еб[аеу]")
 PROFANITY_REGEX = re.compile(r'(?i)\b(ху[йяе]|пизд|бля[дт]|залуп|мудак|мудил|пидор|шлюх|дроч|гандон|сучар|сукин|манда|вагин|жоп[аыу]|г[ао]вн|срак)\b')
 
 try:
@@ -147,7 +146,6 @@ def update_popular_queries(new_topic: str):
     if not new_topic or len(new_topic) < 3: return
     new_topic = new_topic.strip().capitalize()
     
-    # Отсекаем технический мусор
     if "ответ:" in new_topic.lower() or "тема:" in new_topic.lower(): return
     if new_topic.lower() in ["стиль общения", "books take home", "смайлики"]: return
 
@@ -203,7 +201,7 @@ async def send_to_librarian(user_id: int, original_text: str, final_text: str, c
     await save_data_to_gist()
     return True
 
-# --- 6. УЛУЧШЕННЫЙ ПАРСЕР ---
+# --- 6. ЖЕЛЕЗОБЕТОННЫЙ ПАРСЕР ---
 def parse_llm_response(text: str):
     text = text.replace("<|constrain|>", "").replace("<|im_end|>", "").strip()
     result = {"category": "off_topic", "topic": "", "answer": "", "need_clarification": False, "clarification_question": ""}
@@ -225,18 +223,19 @@ def parse_llm_response(text: str):
         if top_m and top_m.group(1).strip().lower() not in ["", "нет", "пусто", "-"]: 
             result["topic"] = top_m.group(1).strip()
             
-        # ОТВЕТ (берем всё до УТОЧНЕНИЯ или до конца)
-        ans_m = re.search(r'ОТВЕТ:\s*(.*)', text, re.IGNORECASE | re.DOTALL)
+        # ОТВЕТ (Берем всё после ОТВЕТ: и до УТОЧНЕНИЕ:)
+        ans_m = re.search(r'ОТВЕТ:\s*(.*?)(?=УТОЧНЕНИЕ:|$)', text, re.IGNORECASE | re.DOTALL)
         if ans_m: 
             ans_text = ans_m.group(1).strip()
-            # Отрезаем УТОЧНЕНИЕ, если оно есть в тексте
-            ans_text = re.split(r'УТОЧНЕНИЕ:', ans_text, flags=re.IGNORECASE)[0].strip()
+            # На всякий случай убираем "ОТВЕТ:", если он затесался в текст
+            ans_text = re.sub(r'^ОТВЕТ:\s*', '', ans_text, flags=re.IGNORECASE)
             result["answer"] = ans_text
         else:
-            # Если модель забыла тег ОТВЕТ, чистим всё вручную
+            # Если тега нет, чистим вручную
             clean = re.sub(r'КАТЕГОРИЯ:\s*.*?\n', '', text, flags=re.IGNORECASE)
             clean = re.sub(r'ТЕМА:\s*.*?\n', '', clean, flags=re.IGNORECASE)
             clean = re.sub(r'УТОЧНЕНИЕ:\s*.*?\n', '', clean, flags=re.IGNORECASE)
+            clean = re.sub(r'ОТВЕТ:\s*', '', clean, flags=re.IGNORECASE)
             result["answer"] = clean.strip()
             
         # Уточнение
@@ -272,20 +271,21 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     ТВОЯ БАЗА ЗНАНИЙ:
     {KB_TEXT}
 
-    КРИТИЧЕСКИЕ ПРАВИЛА:
-    1. ЗАПРЕЩЕНО выдумывать ответы или использовать знания вне БАЗЫ ЗНАНИЙ. Если точного ответа нет, пиши: "В базе знаний нет этой информации, я передал вопрос библиотекарю." (категория need_human).
-    2. Шуточные вопросы, комплименты ("ты краш", "как дела", "что делаешь", "пиши со смайликами", "лол") — классифицируй как "chit_chat". Отвечай дружелюбно. НЕ ОТПРАВЛЯЙ их библиотекарю.
-    3. Если вопрос политика/наука/личное — это "off_topic". Ответ: "Я консультирую только по библиотеке."
-    4. Просьба найти книгу БЕЗ названия — "need_clarification".
-    5. Просьба найти книгу С названием — "need_human".
+    КРИТИЧЕСКИЕ ПРАВИЛА (ОЧЕНЬ ВАЖНО):
+    1. ЗАПРЕЩЕНО выдумывать ответы. Если ответа нет в базе, пиши: "В базе знаний нет этой информации, я передал вопрос библиотекарю." (категория need_human).
+    2. Если пользователь шутит, делает комплимент, пишет "как дела", "что делаешь", "ты краш", "пиши со смайликами" — классифицируй как "chit_chat". 
+       ❌ ЗАПРЕЩЕНО задавать встречные вопросы (НЕ ПИШИ "А как у тебя дела?", "А ты чем занимаешься?"). 
+       ✅ Отвечай коротко и по делу. Пример: "У меня всё отлично! Чем могу помочь в библиотеке? 😊"
+    3. Вопросы про политику, науку, личные темы — это "off_topic". Ответ: "Я консультирую только по библиотеке."
+    4. Просьба найти книгу БЕЗ названия/автора — "need_clarification".
+    5. Просьба найти книгу С названием/автором — "need_human".
 
     ПРАВИЛА ТЕМЫ (topic):
-    - ТОЛЬКО для "library_question" и "need_human".
-    - 2-5 слов на РУССКОМ (до 35 символов).
-    - Не пиши в ТЕМУ слово "ОТВЕТ".
+    - Заполняется для "library_question", "need_human" И "need_clarification".
+    - 2-5 слов на РУССКОМ (до 35 символов). (Например: "Наличие книги Пушкина").
     {topics_instruction}
 
-    ФОРМАТ ОТВЕТА (без markdown, без лишнего текста):
+    ФОРМАТ ОТВЕТА (без markdown):
     КАТЕГОРИЯ: [категория]
     ТЕМА: [суть, если применимо, иначе пусто]
     ОТВЕТ: [ответ]
@@ -321,8 +321,8 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await add_history(user_id, "assistant", answer)
 
-    # ТОП обновляется ТОЛЬКО если это вопрос по библиотеке
-    if category == "library_question" and topic: 
+    # ИСПРАВЛЕНИЕ: Добавляем в топ и уточнения тоже
+    if category in ["library_question", "need_human", "need_clarification"] and topic: 
         update_popular_queries(topic)
 
     if need_clar:
@@ -337,8 +337,8 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         await message.answer(answer)
         await send_to_librarian(user_id, user_text, user_text, case_id)
     else:
-        # Если бот в ответе пишет "ОТВЕТ: " в самом тексте, вырезаем это
-        answer = re.sub(r'^ОТВЕТ:\s*', '', answer, flags=re.IGNORECASE)
+        # ИСПРАВЛЕНИЕ: Агрессивно вычищаем "ОТВЕТ:" из финального текста
+        answer = re.sub(r'(?i)ОТВЕТ:\s*', '', answer)
         await message.answer(answer)
 
     await send_followup(message.chat.id)
@@ -453,7 +453,6 @@ async def global_text_handler(message: types.Message, state: FSMContext):
         
     if await is_user_blocked(user_id): await message.answer("⛔ Вы были заблокированы за нарушение правил общения."); return
 
-    # Проверка мата с границами слов
     if PROFANITY_REGEX.search(message.text):
         warnings = await add_warning(user_id)
         if warnings >= 3: await block_user(user_id); await message.answer("🚫 **Вы заблокированы навсегда.** Причина: нецензурная лексика.")
