@@ -30,15 +30,14 @@ load_dotenv()
 bot = Bot(token=getenv("TG_TOKEN"))
 dp = Dispatcher(storage=MemoryStorage())
 
-# Клиент Groq. Таймаут на одну модель — 7 сек, общий дедлайн в fallback — 14 сек.
+# Клиент Groq: таймаут на одну модель 7 сек, общий дедлайн перебора 14 сек (ТЗ: ≤ 15 сек).
 groq_client = AsyncOpenAI(
     base_url="https://api.groq.com/openai/v1",
     api_key=getenv("GROQ_API_KEY"),
     timeout=7.0
 )
 
-# Список бесплатных моделей Groq. У каждой отдельные лимиты (100 запросов/день, 200K токенов/день).
-# При 429 / ошибке / таймауте пробуем следующую.
+# Бесплатные модели Groq. У каждой свои лимиты (100 запросов/день, 200K токенов/день).
 GROQ_MODELS = [
     "openai/gpt-oss-20b",
     "openai/gpt-oss-120b",
@@ -49,6 +48,7 @@ LIBRARIAN_PASS = getenv("LIBRARIAN_PASSWORD", "admin123")
 GITHUB_TOKEN = getenv("GITHUB_TOKEN")
 GIST_ID = getenv("GIST_ID")
 GIST_FILENAME = "bot_data.json"
+BACKUP_FILENAME = "bot_data_backup.json"
 RENDER_URL = getenv("RENDER_EXTERNAL_URL")
 
 db_cache = {}
@@ -56,6 +56,9 @@ db_is_loaded = False
 user_popular_cache = {}
 BOT_USERNAME = ""
 photo_cache = {}
+
+# Блокировка для последовательных PATCH-запросов к Gist (чтобы не было 409 Conflict)
+save_lock = asyncio.Lock()
 
 FACTS = [
     "Вы знали, что МГТУ им. Н. Э. Баумана начинался как ремесленные классы при приюте для сирот (Московском воспитательном доме) и получил статус Ремесленного учебного заведения в 1830 году?",
@@ -135,6 +138,16 @@ def restore_logs_from_gist():
                 f.write(l + "\n")
 
 
+def _load_backup():
+    if os.path.exists(BACKUP_FILENAME):
+        try:
+            with open(BACKUP_FILENAME, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"DEBUG: Не удалось прочитать бэкап: {e}", flush=True)
+    return None
+
+
 async def load_data_from_gist():
     global db_cache, db_is_loaded
 
@@ -147,32 +160,54 @@ async def load_data_from_gist():
     url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
 
-    for attempt in range(5):
+    loaded_successfully = False
+
+    for attempt in range(10):
         try:
-            timeout = aiohttp.ClientTimeout(total=15)
+            timeout = aiohttp.ClientTimeout(total=25)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get(url, headers=headers) as response:
                     if response.status == 200:
                         data = await response.json()
                         content_str = data["files"].get(GIST_FILENAME, {}).get("content", "")
-                        if content_str and content_str.strip() != "{}":
+                        if content_str and content_str.strip() not in ("", "{}"):
                             try:
-                                db_cache = json.loads(content_str)
-                            except Exception:
-                                db_cache = get_default_cache()
+                                parsed = json.loads(content_str)
+                                db_cache = parsed
+                                db_is_loaded = True
+                                loaded_successfully = True
+                                print(f"DEBUG: Gist загружен. users={list(db_cache.get('users', {}).keys())}", flush=True)
+                                break
+                            except Exception as e:
+                                print(f"DEBUG: Ошибка парсинга JSON из Gist: {e}", flush=True)
                         else:
-                            db_cache = get_default_cache()
-                        db_is_loaded = True
-                        break
+                            # Gist пустой — пробуем бэкап
+                            backup = _load_backup()
+                            if backup:
+                                db_cache = backup
+                                print("DEBUG: Gist пуст, загружен локальный бэкап", flush=True)
+                            else:
+                                db_cache = get_default_cache()
+                                print("DEBUG: Gist пуст, бэкапа нет — стартуем с пустой базы", flush=True)
+                            db_is_loaded = True
+                            loaded_successfully = True
+                            break
                     else:
                         print(f"DEBUG: Gist load status {response.status} (попытка {attempt + 1})", flush=True)
         except Exception as e:
             print(f"DEBUG: Gist load error: {e} (попытка {attempt + 1})", flush=True)
         await asyncio.sleep(2)
-    else:
-        print("🚨 DEBUG: Не удалось загрузить Gist после 5 попыток!", flush=True)
-        db_cache = get_default_cache()
-        db_is_loaded = False
+
+    if not loaded_successfully:
+        print("🚨 DEBUG: Не удалось загрузить Gist после 10 попыток!", flush=True)
+        backup = _load_backup()
+        if backup:
+            db_cache = backup
+            db_is_loaded = True
+            print("DEBUG: Загружен локальный бэкап после сбоя Gist", flush=True)
+        else:
+            db_cache = get_default_cache()
+            db_is_loaded = False
 
     for key, val in get_default_cache().items():
         if key not in db_cache:
@@ -194,23 +229,34 @@ async def load_data_from_gist():
     rebuild_kb()
 
 
-async def save_data_to_gist():
+async def save_data_to_gist() -> bool:
     if not db_is_loaded or not GITHUB_TOKEN or not GIST_ID:
-        return
+        return False
 
     url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
     content_str = json.dumps(db_cache, ensure_ascii=False, indent=2)
     payload = {"files": {GIST_FILENAME: {"content": content_str}}}
 
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.patch(url, headers=headers, json=payload) as response:
-                if response.status != 200:
-                    print(f"DEBUG: Ошибка сохранения Gist: статус {response.status}", flush=True)
-    except Exception as e:
-        print(f"DEBUG: Исключение при сохранении Gist: {e}", flush=True)
+    async with save_lock:
+        for attempt in range(3):
+            try:
+                timeout = aiohttp.ClientTimeout(total=15)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.patch(url, headers=headers, json=payload) as response:
+                        if response.status == 200:
+                            try:
+                                with open(BACKUP_FILENAME, "w", encoding="utf-8") as f:
+                                    f.write(content_str)
+                            except Exception as e:
+                                print(f"DEBUG: Ошибка записи бэкапа: {e}", flush=True)
+                            return True
+                        else:
+                            print(f"DEBUG: Ошибка сохранения Gist: статус {response.status} (попытка {attempt + 1})", flush=True)
+            except Exception as e:
+                print(f"DEBUG: Исключение при сохранении Gist: {e} (попытка {attempt + 1})", flush=True)
+            await asyncio.sleep(2)
+    return False
 
 
 def log_and_save(category: str, action: str, case_id: str = "case_1", response_time: float = 0.0):
@@ -252,9 +298,15 @@ async def get_user_role(user_id: int) -> str | None:
     return db_cache.get("users", {}).get(str(user_id))
 
 
-async def set_user_role(user_id: int, role: str):
+async def set_user_role(user_id: int, role: str) -> bool:
+    if not db_is_loaded:
+        print("DEBUG: Gist ещё не загружен — роль не сохраняю", flush=True)
+        return False
     db_cache.setdefault("users", {})[str(user_id)] = role
-    await save_data_to_gist()
+    ok = await save_data_to_gist()
+    if not ok:
+        print(f"DEBUG: Не удалось сохранить роль {role} для {user_id}", flush=True)
+    return ok
 
 
 async def get_history(user_id: int) -> list:
@@ -377,7 +429,7 @@ async def send_followup(chat_id: int, with_fact: bool = False):
         builder.button(text="🥶 ПОПУЛЯРНЫЕ ВОПРОСЫ", callback_data="show_popular")
         text = "Задайте ваш вопрос!"
         if with_fact:
-            text += f"\n\n🤔 **Вы знали?**\n{random.choice(FACTS)}"
+            text += f"\n\n🤔 Вы знали?\n{random.choice(FACTS)}"
         await bot.send_message(chat_id, text, reply_markup=builder.as_markup(), parse_mode="Markdown")
     except Exception:
         pass
@@ -463,7 +515,6 @@ async def send_to_librarian(
 # --- 6. ПАРСЕР ---
 
 def parse_llm_response(text: str):
-    # Чистим технические артефакты и возможный markdown (Qwen любит ** и `)
     text = text.replace("<|constrain|>", "").replace("<|im_end|>", "").strip()
     text = text.replace("**", "").replace("`", "")
 
@@ -539,12 +590,6 @@ def answer_has_invented_numbers(answer: str, kb_text: str) -> bool:
 # --- 8. FALLBACK МЕЖДУ МОДЕЛЯМИ GROQ ---
 
 async def call_llm_with_fallback(messages, temperature=0.0):
-    """
-    Перебирает бесплатные модели Groq.
-    У каждой модели отдельные лимиты (100 запросов/день, 200K токенов/день).
-    Общий дедлайн — 14 сек, чтобы уложиться в требование «ответ ≤ 15 сек».
-    Возвращает (content, model_name) или (None, None).
-    """
     deadline = time.time() + 14.0
 
     for model in GROQ_MODELS:
@@ -672,7 +717,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     except Exception:
         pass
 
-    # F9: недоступность нейросети -> запасной ответ + запись в журнал
     if not raw_content:
         await safe_send_photo(message.chat.id, "3.jpg", "Извините, нейросеть временно недоступна. Попробуйте позже.")
         log_and_save(category="непонятно/вне темы", action="отказал", case_id=case_id, response_time=elapsed)
@@ -684,7 +728,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     answer, need_clar = result["answer"], result["need_clarification"]
     clar_q = result["clarification_question"]
 
-    # Анти-галлюцинации: если в ответе есть числа, которых нет в kb.json — эскалируем
     if category in ["library_question", "need_clarification", "compliment", "chit_chat"] and answer_has_invented_numbers(answer, KB_TEXT):
         print(f"⚠ DEBUG: Отловлена галлюцинация по числам. Ответ: {answer}", flush=True)
         category = "need_human"
@@ -693,7 +736,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         need_clar = False
         clar_q = ""
 
-    # --- profanity / gibberish ---
     if category in ["profanity", "gibberish"]:
         hist = db_cache.get("histories", {}).get(str(user_id), [])
         if hist and hist[-1]["role"] == "user":
@@ -718,7 +760,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await add_history(user_id, "assistant", answer)
 
-    # --- Режим уточнения книги ---
     if is_clarification:
         if category in ["need_human", "library_question"]:
             if category == "need_human":
@@ -757,7 +798,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
             await send_followup(message.chat.id, show_fact)
             return
 
-    # --- Обычная логика ---
     if category in ["library_question", "need_clarification"] and topic:
         update_popular_queries(topic)
 
@@ -992,7 +1032,6 @@ async def cmd_bad_answers(message: types.Message):
         builder.button(text="😑 Ответ чат-бота", callback_data=f"show_bot_ans_{case_id}")
         await message.answer(f"❓ Вопрос: {q}\nПричина: {r}", reply_markup=builder.as_markup())
 
-
 # --- 12. СТАРТ И РОЛИ ---
 
 @dp.message(Command("cancel"))
@@ -1008,6 +1047,10 @@ async def cmd_cancel(message: types.Message, state: FSMContext):
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
+    if not db_is_loaded:
+        await message.answer("⏳ Загружаю данные пользователей, подождите пару секунд...")
+        return
+
     user_id = message.from_user.id
     if await is_user_blocked(user_id):
         await message.answer("⚠ Вы были заблокированы.")
@@ -1061,8 +1104,16 @@ async def cmd_logout(message: types.Message, state: FSMContext):
 
 @dp.callback_query(BotStates.choosing_role, F.data == "role_user")
 async def process_user_role(callback: types.CallbackQuery, state: FSMContext):
+    if not db_is_loaded:
+        await callback.answer("Данные ещё загружаются, подождите пару секунд...", show_alert=True)
+        return
+
     await callback.answer()
-    await set_user_role(callback.from_user.id, "user")
+    ok = await set_user_role(callback.from_user.id, "user")
+    if not ok:
+        await callback.message.answer("⚠ Не удалось сохранить роль. Попробуйте ещё раз.")
+        return
+
     if "histories" in db_cache and str(callback.from_user.id) in db_cache["histories"]:
         db_cache["histories"][str(callback.from_user.id)] = []
         await save_data_to_gist()
@@ -1078,6 +1129,10 @@ async def process_user_role(callback: types.CallbackQuery, state: FSMContext):
 
 @dp.callback_query(BotStates.choosing_role, F.data == "role_librarian")
 async def process_librarian_role(callback: types.CallbackQuery, state: FSMContext):
+    if not db_is_loaded:
+        await callback.answer("Данные ещё загружаются, подождите пару секунд...", show_alert=True)
+        return
+
     await callback.answer()
     try:
         await callback.message.edit_caption(caption="Введите пароль библиотекаря:")
@@ -1092,12 +1147,19 @@ async def process_librarian_role(callback: types.CallbackQuery, state: FSMContex
 @dp.message(BotStates.waiting_password)
 async def check_password(message: types.Message, state: FSMContext):
     if message.text == LIBRARIAN_PASS:
-        await set_user_role(message.from_user.id, "librarian")
-        await message.answer(
-            "✅ Авторизация успешна и сохранена. Ждите вопросы.\n"
-            "Команды: /report, /verify, /bad_answers"
-        )
-        await state.clear()
+        if not db_is_loaded:
+            await message.answer("⏳ Данные ещё загружаются, попробуйте через пару секунд...")
+            return
+
+        ok = await set_user_role(message.from_user.id, "librarian")
+        if ok:
+            await message.answer(
+                "✅ Авторизация успешна и сохранена. Ждите вопросы.\n"
+                "Команды: /report, /verify, /bad_answers, /add_kb"
+            )
+            await state.clear()
+        else:
+            await message.answer("⚠ Не удалось сохранить роль в Gist. Попробуйте ещё раз через пару секунд.")
     else:
         await message.answer("⚠ Неверный пароль.")
 
@@ -1145,7 +1207,6 @@ async def global_text_handler(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     role = await get_user_role(user_id)
 
-    # --- Библиотекарь отвечает студенту через Reply ---
     if role == "librarian":
         if not message.reply_to_message:
             await message.answer("⚠ Чтобы ответить студенту, зажмите его сообщение и выберите 'Ответ' (Reply).")
@@ -1171,18 +1232,15 @@ async def global_text_handler(message: types.Message, state: FSMContext):
             await message.answer("⚠ Связь потеряна.")
         return
 
-    # --- Заблокирован? ---
     if await is_user_blocked(user_id):
         await message.answer("⚠ Вы были заблокированы за нарушение правил общения.")
         return
 
-    # --- Режим уточнения книги ---
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
         await process_user_query(message, message.text, state, is_clarification=True)
         return
 
-    # --- Умный кэш из kb.json (мгновенный ответ без нейросети) ---
     cached_answer = check_smart_cache(message.text)
     if cached_answer:
         case_id = str(uuid.uuid4())[:8]
@@ -1197,7 +1255,6 @@ async def global_text_handler(message: types.Message, state: FSMContext):
         await send_followup(message.chat.id, show_fact)
         return
 
-    # --- Обычный запрос через нейросеть ---
     await process_user_query(message, message.text, state)
 
 
@@ -1241,12 +1298,22 @@ async def main():
     BOT_USERNAME = bot_info.username
     print(f"--> Username бота: @{BOT_USERNAME}", flush=True)
 
-    await load_data_from_gist()
-    asyncio.create_task(retry_load_loop())
+    # Сначала поднимаем веб-сервер, чтобы Render не убил контейнер
+    await start_web_server()
+
+    # Ждём, пока загрузится Gist, и только потом запускаем polling
+    print("--> Ожидание загрузки данных из Gist...", flush=True)
+    while not db_is_loaded:
+        await load_data_from_gist()
+        if not db_is_loaded:
+            await asyncio.sleep(5)
+
+    print("--> Данные из Gist загружены, запускаем polling...", flush=True)
+
     asyncio.create_task(auto_save_loop())
     asyncio.create_task(keep_alive_loop())
     asyncio.create_task(notify_users_on_startup())
-    await start_web_server()
+
     await dp.start_polling(bot)
 
 
