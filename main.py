@@ -576,9 +576,9 @@ async def fb_bad_reason(callback: types.CallbackQuery):
     
     # Кнопка "Ответ чат-бота" в уведомлении библиотекарю
     builder = InlineKeyboardBuilder()
-    builder.button(text="🤖 Ответ чат-бота", callback_data=f"show_bot_ans_{case_id}")
+    builder.button(text="😑 Ответ чат-бота", callback_data=f"show_bot_ans_{case_id}")
     
-    note = f"👎 Дизлайк (причина: {reason_text})\n🤖 Ответ Олега: {last_bot_msg}"
+    note = f"👎 Дизлайк (причина: {reason_text})\n Ответ Олега: {last_bot_msg}"
     await send_to_librarian(
         user_id, last_user_msg, last_user_msg, case_id,
         note=note,
