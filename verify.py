@@ -7,7 +7,6 @@ GENESIS_HASH = "0" * 64
 
 
 def compute_hash(record_without_hash: dict) -> str:
-    """Повторно считает SHA-256 тела записи без 'hash'."""
     payload = json.dumps(record_without_hash, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
