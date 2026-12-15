@@ -224,10 +224,10 @@ def get_photo(filename: str) -> FSInputFile:
 async def send_followup(chat_id: int, with_fact: bool = False):
     try:
         builder = InlineKeyboardBuilder()
-        builder.button(text="⬆ ПОПУЛЯРНЫЕ ВОПРОСЫ ⬆", callback_data="show_popular")
-        text = "Задайте ваш вопрос, я — Олег!"
+        builder.button(text="ПОПУЛЯРНЫЕ ВОПРОСЫ", callback_data="show_popular")
+        text = "Задайте ваш вопрос!"
         if with_fact:
-            text += f"\n\n💡 **А вы знали?**\n{random.choice(FACTS)}"
+            text += f"\n\n💡 **Вы знали?**\n{random.choice(FACTS)}"
         await bot.send_message(chat_id, text, reply_markup=builder.as_markup(), parse_mode="Markdown")
     except Exception: pass
 
@@ -354,10 +354,10 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     try:
         status_msg = await message.answer_photo(
             photo=get_photo("2.jpg"), 
-            caption="⏳ Олег обрабатывает запрос... (0 сек.)"
+            caption="Обрабатываю запрос... (0 сек.)"
         )
     except Exception:
-        status_msg = await message.answer("⏳ Олег обрабатывает запрос... (0 сек.)")
+        status_msg = await message.answer("Обрабатываю запрос... (0 сек.)")
 
     timer_task = asyncio.create_task(run_live_timer(status_msg))
 
@@ -378,7 +378,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     1. "library_question" — вопросы про книги, режим работы, услуги библиотеки, на которые есть ответ в базе.
     2. "compliment" — пользователь хвалит тебя или делает комплимент ("Ты краш", "Ты молодец", "Спасибо, Олег", "Ты лучший"). Ответь коротко и мило: "Спасибо! Мне очень приятно 😊".
     3. "chit_chat" — приветствия ("Привет", "Здравствуй"), светская беседа ("Как дела", "Что делаешь"), просьбы изменить стиль ("Пиши со смайликами"). Отвечай дружелюбно и коротко. ЗАПРЕЩЕНО задавать встречные вопросы.
-    4. "off_topic" — прямые вопросы не по теме (политика, наука, математика, личные вопросы). Ответ строго: "Я консультирую только по библиотеке."
+    4. "off_topic" — прямые вопросы не по теме (политика, наука, математика, личные вопросы, филосовские вопросы). Ответ строго: "Я консультирую только по библиотеке."
     5. "need_clarification" — пользователь просит найти/забронировать книгу, но НЕ УКАЗАЛ автора и точное название. Ответ: "Пожалуйста, уточните автора и точное название книги." ТЕМА: "Поиск книги".
     6. "need_human" — пользователь указал автора и название книги, но в базе нет ответа, или это жалоба/сложная заявка. Ответ: "В базе знаний нет этой информации, я передал вопрос библиотекарю." ТЕМА ПУСТАЯ.
     7. "profanity" — пользователь использует нецензурную лексику, мат, грубые оскорбления или брань. ТЕМА ПУСТАЯ. ОТВЕТ: "Пожалуйста, не используйте нецензурную лексику."
@@ -570,26 +570,6 @@ async def cmd_send(message: types.Message):
     except Exception as e:
         await message.answer(f"❌ Ошибка: {e}")
 
-@dp.message(Command("add_kb"))
-async def cmd_add_kb(message: types.Message):
-    role = await get_user_role(message.from_user.id)
-    if role != 'librarian': return
-    
-    parts = message.text.split("|")
-    if len(parts) != 2:
-        await message.answer("⚠️ Формат: `/add_kb Вопрос | Ответ`")
-        return
-    
-    q = parts[0].replace("/add_kb", "").strip()
-    a = parts[1].strip()
-    
-    custom_kb = db_cache.setdefault("custom_kb", [])
-    custom_kb.append({"question": q, "answer": a})
-    
-    rebuild_kb()
-    await save_data_to_gist()
-    await message.answer(f"✅ Добавлено в базу знаний!\n\nВ: {q}\nО: {a}")
-
 @dp.message(Command("bad_answers"))
 async def cmd_bad_answers(message: types.Message):
     role = await get_user_role(message.from_user.id)
@@ -609,14 +589,14 @@ async def cmd_bad_answers(message: types.Message):
 @dp.message(Command("reset"))
 async def cmd_reset(message: types.Message, state: FSMContext):
     await clear_history(message.from_user.id); await state.clear()
-    await message.answer("🧹 История диалога очищена."); await send_followup(message.chat.id)
+    await message.answer("⚠ История диалога очищена."); await send_followup(message.chat.id)
 
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: types.Message, state: FSMContext):
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
         await state.set_state(BotStates.user_chat)
-        await message.answer("❌ Уточнение отменено.")
+        await message.answer("⚠ Уточнение отменено.")
         await send_followup(message.chat.id)
     else:
         await message.answer("Вам нечего отменять.")
