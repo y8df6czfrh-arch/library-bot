@@ -65,6 +65,14 @@ FACTS = [
     "Вы знали, что вход в библиотеку древнеегипетского фараона Рамсеса II в Фивах украшала надпись «Аптека для души»?"
 ]
 
+BAD_REASONS = {
+    "wrong": "Неточный/неверный ответ",
+    "offtopic": "Ответ не по теме",
+    "hard": "Слишком сложно/непонятно",
+    "gibberish": "Бред/ошибка нейросети",
+    "other": "Другое"
+}
+
 try:
     with open("kb.json", "r", encoding="utf-8") as f:
         BASE_KB = json.load(f)
@@ -173,7 +181,6 @@ async def get_user_role(user_id: int) -> str | None:
 
 async def set_user_role(user_id: int, role: str): 
     db_cache.setdefault("users", {})[str(user_id)] = role
-    # Мгновенное сохранение роли в Gist, чтобы она не слетала при рестарте
     await save_data_to_gist()
 
 async def get_history(user_id: int) -> list: 
@@ -284,17 +291,21 @@ async def safe_send_photo(chat_id: int, photo_name: str, caption: str, reply_mar
         print(f"DEBUG: Ошибка отправки фото {photo_name}: {e}", flush=True)
         await bot.send_message(chat_id, caption, reply_markup=reply_markup)
 
-async def send_to_librarian(user_id: int, original_text: str, final_text: str, case_id: str):
+async def send_to_librarian(user_id: int, original_text: str, final_text: str, case_id: str, note: str = "", notify_if_none: bool = True):
     librarians = await get_active_librarians()
     if not librarians:
-        await bot.send_message(user_id, "(Сейчас нет библиотекарей онлайн).")
+        if notify_if_none:
+            await bot.send_message(user_id, "(Сейчас нет библиотекарей онлайн).")
         return False
     
     history = await get_history(user_id)
     context_text = "\n".join([f"{'Студент' if m['role']=='user' else 'Олег'}: {m['content']}" for m in history[-3:]])
     
     for lib_id in librarians:
-        msg_text = f"❓ Вопрос (Кейс {case_id})\n\n"
+        msg_text = f"❓ Вопрос (Кейс {case_id})\n"
+        if note:
+            msg_text += f"{note}\n"
+        msg_text += "\n"
         if original_text != final_text: msg_text += f"Изначальный запрос: {original_text}\n\n"
         msg_text += f"Детали: {final_text}\n\n"
         msg_text += f"--- Контекст ---\n{context_text}\n\nReply для ответа."
@@ -441,7 +452,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     answer, need_clar = result["answer"], result["need_clarification"]
     clar_q = result["clarification_question"]
 
-    # --- ОБРАБОТКА НАРУШЕНИЙ И БЕССМЫСЛИЦЫ (6.jpg) ---
     if category in ["profanity", "gibberish"]:
         hist = db_cache.get("histories", {}).get(str(user_id), [])
         if hist and hist[-1]["role"] == "user":
@@ -465,7 +475,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await add_history(user_id, "assistant", answer)
 
-    # --- ЛОГИКА УТОЧНЕНИЯ ---
     if is_clarification:
         if category in ["need_human", "library_question"]:
             if category == "need_human":
@@ -494,7 +503,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
             await send_followup(message.chat.id, show_fact)
             return
 
-    # --- ОБЫЧНАЯ ЛОГИКА ---
     if category in ["library_question", "need_clarification"] and topic: 
         update_popular_queries(topic)
 
@@ -530,14 +538,39 @@ async def fb_good(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("fb_bad_"))
 async def fb_bad(callback: types.CallbackQuery):
     case_id = callback.data.split("_")[2]
+    builder = InlineKeyboardBuilder()
+    for code, text in BAD_REASONS.items():
+        builder.button(text=text, callback_data=f"bad_reason_{case_id}_{code}")
+    builder.adjust(1)
+    await callback.message.edit_reply_markup(reply_markup=builder.as_markup())
+    await callback.answer("Что именно не понравилось?")
+
+@dp.callback_query(F.data.startswith("bad_reason_"))
+async def fb_bad_reason(callback: types.CallbackQuery):
+    parts = callback.data.split("_")
+    if len(parts) < 4:
+        await callback.answer("Ошибка")
+        return
+    case_id = parts[2]
+    reason_code = parts[3]
+    reason_text = BAD_REASONS.get(reason_code, "Другое")
+    
+    user_id = callback.from_user.id
     bad_ratings = db_cache.setdefault("bad_ratings", {})
-    user_hist = db_cache.get("histories", {}).get(str(callback.from_user.id), [])
+    user_hist = db_cache.get("histories", {}).get(str(user_id), [])
     last_user_msg = next((m["content"] for m in reversed(user_hist) if m["role"] == "user"), "Неизвестный вопрос")
-    bad_ratings[case_id] = last_user_msg
+    bad_ratings[case_id] = {"question": last_user_msg, "reason": reason_text}
     await save_data_to_gist()
     
-    await callback.answer("Спасибо за обратную связь! Мы исправим этот ответ.")
     await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Спасибо! Отзыв передан библиотекарю.")
+    
+    # Уведомляем библиотекарей (без сообщения пользователю, если их нет)
+    await send_to_librarian(
+        user_id, last_user_msg, last_user_msg, case_id,
+        note=f"👎 Дизлайк (причина: {reason_text})",
+        notify_if_none=False
+    )
 
 @dp.callback_query(F.data == "call_lib")
 async def call_lib(callback: types.CallbackQuery, state: FSMContext):
@@ -578,8 +611,13 @@ async def cmd_bad_answers(message: types.Message):
         return
         
     text = "👎 **Вопросы с плохими ответами (требуют внимания):**\n\n"
-    for case_id, question in list(bad.items())[-10:]:
-        text += f"- {question}\n"
+    for case_id, data in list(bad.items())[-10:]:
+        if isinstance(data, dict):
+            q = data.get("question", "Неизвестный вопрос")
+            r = data.get("reason", "не указана")
+            text += f"- {q} — причина: {r}\n"
+        else:
+            text += f"- {data}\n"
     await message.answer(text)
 
 # --- 10. ОСТАЛЬНЫЕ ХЭНДЛЕРЫ ---
@@ -602,7 +640,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
         
     role = await get_user_role(user_id)
     if role == 'librarian': 
-        await message.answer("Вы авторизованы как Библиотекарь.\nДоступные команды: /report, /send, /add_kb, /bad_answers, /logout")
+        await message.answer("Вы авторизованы как Библиотекарь.\nДоступные команды: /report, /bad_answers, /logout")
         await state.clear()
         return
     elif role == 'user':
