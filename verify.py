@@ -5,11 +5,19 @@ import os
 LOG_FILE = "logs.jsonl"
 GENESIS_HASH = "0" * 64
 
+
 def compute_hash(record_without_hash: dict) -> str:
+    """Повторно считает SHA-256 тела записи без 'hash'."""
     payload = json.dumps(record_without_hash, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-def verify_logs():
+
+def verify_logs() -> bool:
+    """
+    F6: проверяет, что каждая запись журнала имеет корректный prev_hash
+    и что её hash совпадает с пересчитанным.
+    Если файла ещё нет — считаем, что нарушений нет (0 записей).
+    """
     if not os.path.exists(LOG_FILE):
         print("[ИНФО] Файл журнала ещё не создан (0 записей). Целостность не нарушена.")
         return True
@@ -22,6 +30,7 @@ def verify_logs():
             line = line.strip()
             if not line:
                 continue
+
             line_number += 1
             try:
                 record = json.loads(line)
@@ -30,7 +39,7 @@ def verify_logs():
                 return False
 
             if "hash" not in record or "prev_hash" not in record:
-                print(f"[ОШИБКА] Строка {line_number}: отсутствуют обязательные поля.")
+                print(f"[ОШИБКА] Строка {line_number}: отсутствуют поля хэш-цепочки.")
                 return False
 
             if record["prev_hash"] != expected_prev_hash:
@@ -53,6 +62,7 @@ def verify_logs():
 
     print(f"[OK] Целостность журнала подтверждена. Проверено записей: {line_number}.")
     return True
+
 
 if __name__ == "__main__":
     verify_logs()
