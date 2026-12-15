@@ -48,7 +48,6 @@ db_is_loaded = False
 user_popular_cache = {} 
 BOT_USERNAME = ""
 
-# Список интересных фактов о книгах и МГТУ им. Баумана
 FACTS = [
     "Вы знали, что МГТУ им. Н. Э. Баумана начинался как ремесленные классы при приюте для сирот (Московском воспитательном доме) и получил статус Ремесленного учебного заведения в 1830 году?",
     "Вы знали, что разработанный в Бауманке «русский метод» обучения инженеров, объединяющий теорию с работой в мастерских, получил золотую медаль на Всемирной выставке в Вене в 1873 году и был перенят ведущими вузами мира, включая MIT?",
@@ -66,7 +65,6 @@ FACTS = [
     "Вы знали, что вход в библиотеку древнеегипетского фараона Рамсеса II в Фивах украшала надпись «Аптека для души»?"
 ]
 
-# Загрузка базовой базы знаний
 try:
     with open("kb.json", "r", encoding="utf-8") as f:
         BASE_KB = json.load(f)
@@ -106,20 +104,30 @@ async def load_data_from_gist():
 
     url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
-    try:
-        timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, headers=headers) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    content_str = data["files"].get(GIST_FILENAME, {}).get("content", "")
-                    if content_str and content_str.strip() != "{}":
-                        try: db_cache = json.loads(content_str)
-                        except: db_cache = get_default_cache()
-                    else: db_cache = get_default_cache()
-                    db_is_loaded = True
-                else: db_cache = get_default_cache(); db_is_loaded = False
-    except Exception: db_cache = get_default_cache(); db_is_loaded = False
+    
+    for attempt in range(5):
+        try:
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=headers) as response:
+                    if response.status == 200:
+                        data = await response.json()
+                        content_str = data["files"].get(GIST_FILENAME, {}).get("content", "")
+                        if content_str and content_str.strip() != "{}":
+                            try: db_cache = json.loads(content_str)
+                            except: db_cache = get_default_cache()
+                        else: db_cache = get_default_cache()
+                        db_is_loaded = True
+                        break
+                    else:
+                        print(f"DEBUG: Gist load status {response.status} (попытка {attempt+1})", flush=True)
+        except Exception as e:
+            print(f"DEBUG: Gist load error: {e} (попытка {attempt+1})", flush=True)
+        await asyncio.sleep(2)
+    else:
+        print("🚨 DEBUG: Не удалось загрузить Gist после 5 попыток!", flush=True)
+        db_cache = get_default_cache()
+        db_is_loaded = False
     
     for key, val in get_default_cache().items():
         if key not in db_cache: db_cache[key] = val
@@ -134,8 +142,11 @@ async def save_data_to_gist():
     try:
         timeout = aiohttp.ClientTimeout(total=10)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            await session.patch(url, headers=headers, json=payload)
-    except Exception: pass
+            async with session.patch(url, headers=headers, json=payload) as response:
+                if response.status != 200:
+                    print(f"DEBUG: Ошибка сохранения Gist: статус {response.status}", flush=True)
+    except Exception as e:
+        print(f"DEBUG: Исключение при сохранении Gist: {e}", flush=True)
 
 async def auto_save_loop():
     while True:
@@ -151,9 +162,19 @@ async def keep_alive_loop():
                 await session.get(RENDER_URL)
         except Exception: pass
 
+async def retry_load_loop():
+    while not db_is_loaded:
+        await asyncio.sleep(5)
+        await load_data_from_gist()
+
 # --- 3. ОБЕРТКИ И УМНЫЙ КЭШ ---
-async def get_user_role(user_id: int) -> str | None: return db_cache.get("users", {}).get(str(user_id))
-async def set_user_role(user_id: int, role: str): db_cache.setdefault("users", {})[str(user_id)] = role
+async def get_user_role(user_id: int) -> str | None: 
+    return db_cache.get("users", {}).get(str(user_id))
+
+async def set_user_role(user_id: int, role: str): 
+    db_cache.setdefault("users", {})[str(user_id)] = role
+    # Мгновенное сохранение роли в Gist, чтобы она не слетала при рестарте
+    await save_data_to_gist()
 
 async def get_history(user_id: int) -> list: 
     hist = db_cache.get("histories", {}).get(str(user_id), [])[-4:]
@@ -164,11 +185,11 @@ async def add_history(user_id: int, role: str, content: str):
     if len(db_cache["histories"][str(user_id)]) > 10:
         db_cache["histories"][str(user_id)] = db_cache["histories"][str(user_id)][-10:]
 
-async def clear_history(user_id: int):
-    if "histories" in db_cache and str(user_id) in db_cache["histories"]: db_cache["histories"][str(user_id)] = []
+async def get_active_librarians() -> list: 
+    return [int(uid) for uid, role in db_cache.get("users", {}).items() if role == 'librarian']
 
-async def get_active_librarians() -> list: return [int(uid) for uid, role in db_cache.get("users", {}).items() if role == 'librarian']
-async def is_user_blocked(user_id: int) -> bool: return user_id in db_cache.get("blocked", [])
+async def is_user_blocked(user_id: int) -> bool: 
+    return user_id in db_cache.get("blocked", [])
 
 async def add_warning(user_id: int) -> int:
     warnings = db_cache.setdefault("warnings", {})
@@ -176,7 +197,8 @@ async def add_warning(user_id: int) -> int:
     return warnings[str(user_id)]
 
 async def block_user(user_id: int):
-    if user_id not in db_cache.setdefault("blocked", []): db_cache["blocked"].append(user_id)
+    if user_id not in db_cache.setdefault("blocked", []): 
+        db_cache["blocked"].append(user_id)
 
 def check_smart_cache(user_text: str, cutoff=0.6):
     if not KB_LIST: return None
@@ -251,9 +273,7 @@ def get_feedback_keyboard(case_id: str):
     return builder.as_markup()
 
 async def safe_send_photo(chat_id: int, photo_name: str, caption: str, reply_markup=None):
-    """Отправляет фото с подписью. Если подпись длинная или фото не найдено — шлет текстом."""
     try:
-        # Убираем markdown-звездочки для caption, если они могут сломать разметку
         clean_caption = caption.replace("**", "")
         if len(clean_caption) > 950:
             await bot.send_photo(chat_id, photo=get_photo(photo_name))
@@ -339,7 +359,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     if not user_text or not user_text.strip():
         return
 
-    # Счетчик сообщений для периодических фактов
     db_cache["msg_counter"] = db_cache.get("msg_counter", 0) + 1
     show_fact = (db_cache["msg_counter"] % 4 == 0)
 
@@ -350,7 +369,6 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         orig_req = data.get("original_request", "")
         orig_case_id = data.get("case_id", case_id)
 
-    # Отправляем картинку ожидания (2.jpg) с таймером в подписи
     try:
         status_msg = await message.answer_photo(
             photo=get_photo("2.jpg"), 
@@ -378,7 +396,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     1. "library_question" — вопросы про книги, режим работы, услуги библиотеки, на которые есть ответ в базе.
     2. "compliment" — пользователь хвалит тебя или делает комплимент ("Ты краш", "Ты молодец", "Спасибо, Олег", "Ты лучший"). Ответь коротко и мило: "Спасибо! Мне очень приятно 😊".
     3. "chit_chat" — приветствия ("Привет", "Здравствуй"), светская беседа ("Как дела", "Что делаешь"), просьбы изменить стиль ("Пиши со смайликами"). Отвечай дружелюбно и коротко. ЗАПРЕЩЕНО задавать встречные вопросы.
-    4. "off_topic" — прямые вопросы не по теме (политика, наука, математика, личные вопросы, филосовские вопросы). Ответ строго: "Я консультирую только по библиотеке."
+    4. "off_topic" — прямые вопросы не по теме (политика, наука, математика, личные вопросы, философские вопросы). Ответ строго: "Я консультирую только по библиотеке."
     5. "need_clarification" — пользователь просит найти/забронировать книгу, но НЕ УКАЗАЛ автора и точное название. Ответ: "Пожалуйста, уточните автора и точное название книги." ТЕМА: "Поиск книги".
     6. "need_human" — пользователь указал автора и название книги, но в базе нет ответа, или это жалоба/сложная заявка. Ответ: "В базе знаний нет этой информации, я передал вопрос библиотекарю." ТЕМА ПУСТАЯ.
     7. "profanity" — пользователь использует нецензурную лексику, мат, грубые оскорбления или брань. ТЕМА ПУСТАЯ. ОТВЕТ: "Пожалуйста, не используйте нецензурную лексику."
@@ -476,11 +494,10 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
             await send_followup(message.chat.id, show_fact)
             return
 
-    # --- ОБЫЧНАЯ ЛОГИКА (НЕ УТОЧНЕНИЕ) ---
+    # --- ОБЫЧНАЯ ЛОГИКА ---
     if category in ["library_question", "need_clarification"] and topic: 
         update_popular_queries(topic)
 
-    # Выбор картинки по категории
     if need_clar and category == "need_clarification":
         await message.answer(answer, reply_markup=get_feedback_keyboard(case_id))
         await state.update_data(original_request=user_text, case_id=case_id)
@@ -490,25 +507,21 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     if category == "need_human":
         if "передал" not in answer.lower() and "библиотекарю" not in answer.lower():
             answer += "\n\n👨‍💻 Я передал ваш вопрос библиотекарю."
-        # Третья картинка: нет ответа в базе
         await safe_send_photo(message.chat.id, "3.jpg", answer, reply_markup=get_feedback_keyboard(case_id))
         await send_to_librarian(user_id, user_text, user_text, case_id)
 
     elif category == "compliment":
-        # Четвертая картинка: комплимент
         await safe_send_photo(message.chat.id, "4.jpg", answer, reply_markup=get_feedback_keyboard(case_id))
 
     elif category == "off_topic":
-        # Пятая картинка: не понял / вопрос не по теме
         await safe_send_photo(message.chat.id, "5.jpg", answer, reply_markup=get_feedback_keyboard(case_id))
 
     else:
-        # library_question и chit_chat — обычный текстовый ответ
         await message.answer(answer, reply_markup=get_feedback_keyboard(case_id))
 
     await send_followup(message.chat.id, show_fact)
 
-# --- 9. ХЭНДЛЕРЫ КНОПОК ---
+# --- 8. ХЭНДЛЕРЫ КНОПОК ---
 @dp.callback_query(F.data.startswith("fb_good_"))
 async def fb_good(callback: types.CallbackQuery):
     await callback.answer("Спасибо за оценку! 😊")
@@ -539,7 +552,7 @@ async def call_lib(callback: types.CallbackQuery, state: FSMContext):
     await send_to_librarian(user_id, last_q, last_q, case_id)
     await callback.message.edit_reply_markup(reply_markup=None)
 
-# --- 10. АДМИН-КОМАНДЫ ---
+# --- 9. КОМАНДЫ БИБЛИОТЕКАРЯ ---
 @dp.message(Command("report"))
 async def cmd_report(message: types.Message):
     role = await get_user_role(message.from_user.id)
@@ -570,6 +583,26 @@ async def cmd_send(message: types.Message):
     except Exception as e:
         await message.answer(f"❌ Ошибка: {e}")
 
+@dp.message(Command("add_kb"))
+async def cmd_add_kb(message: types.Message):
+    role = await get_user_role(message.from_user.id)
+    if role != 'librarian': return
+    
+    parts = message.text.split("|")
+    if len(parts) != 2:
+        await message.answer("⚠️ Формат: `/add_kb Вопрос | Ответ`")
+        return
+    
+    q = parts[0].replace("/add_kb", "").strip()
+    a = parts[1].strip()
+    
+    custom_kb = db_cache.setdefault("custom_kb", [])
+    custom_kb.append({"question": q, "answer": a})
+    
+    rebuild_kb()
+    await save_data_to_gist()
+    await message.answer(f"✅ Добавлено в базу знаний!\n\nВ: {q}\nО: {a}")
+
 @dp.message(Command("bad_answers"))
 async def cmd_bad_answers(message: types.Message):
     role = await get_user_role(message.from_user.id)
@@ -585,12 +618,7 @@ async def cmd_bad_answers(message: types.Message):
         text += f"- {question}\n"
     await message.answer(text)
 
-# --- 11. ОСТАЛЬНЫЕ ХЭНДЛЕРЫ ---
-@dp.message(Command("reset"))
-async def cmd_reset(message: types.Message, state: FSMContext):
-    await clear_history(message.from_user.id); await state.clear()
-    await message.answer("⚠ История диалога очищена."); await send_followup(message.chat.id)
-
+# --- 10. ОСТАЛЬНЫЕ ХЭНДЛЕРЫ ---
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: types.Message, state: FSMContext):
     current_state = await state.get_state()
@@ -601,21 +629,18 @@ async def cmd_cancel(message: types.Message, state: FSMContext):
     else:
         await message.answer("Вам нечего отменять.")
 
-@dp.message(Command("clearall"))
-async def cmd_clearall(message: types.Message, state: FSMContext):
-    global db_cache
-    db_cache = get_default_cache(); await save_data_to_gist(); await state.clear()
-    rebuild_kb()
-    await message.answer("⚠ Очистка данных. \nВсе данные удалены. Напиши /start.")
-
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
-    if await is_user_blocked(user_id): await message.answer("⛔ Вы были заблокированы."); return
+    if await is_user_blocked(user_id): 
+        await message.answer("⛔ Вы были заблокированы.")
+        return
+        
     role = await get_user_role(user_id)
     if role == 'librarian': 
         await message.answer("Вы авторизованы как Библиотекарь.\nДоступные команды: /report, /send, /add_kb, /bad_answers, /logout")
-        await state.clear(); return
+        await state.clear()
+        return
     elif role == 'user':
         await safe_send_photo(message.chat.id, "1.jpg", "Привет! Я Олег — твой ИИ-помощник библиотеки МГТУ им. Баумана. Задай любой вопрос по библиотеке!")
         await state.set_state(BotStates.user_chat)
@@ -627,7 +652,6 @@ async def cmd_start(message: types.Message, state: FSMContext):
     builder.button(text="🤫 Я студент", callback_data="role_user")
     builder.button(text="🧐 Я библиотекарь", callback_data="role_librarian")
     
-    # Первая картинка в приветствии
     try:
         await message.answer_photo(
             photo=get_photo("1.jpg"),
@@ -645,17 +669,23 @@ async def cmd_start(message: types.Message, state: FSMContext):
 
 @dp.message(Command("logout"))
 async def cmd_logout(message: types.Message, state: FSMContext):
-    await set_user_role(message.from_user.id, None); await state.clear()
-    await message.answer("⚠ Вы вышли из аккаунта. Нажмите /start.")
+    await set_user_role(message.from_user.id, None)
+    await state.clear()
+    await message.answer("🚪 Вы вышли из аккаунта. Нажмите /start.")
 
 @dp.callback_query(BotStates.choosing_role, F.data == "role_user")
 async def process_user_role(callback: types.CallbackQuery, state: FSMContext):
-    await callback.answer(); await set_user_role(callback.from_user.id, 'user'); await clear_history(callback.from_user.id)
+    await callback.answer()
+    await set_user_role(callback.from_user.id, 'user')
+    if "histories" in db_cache and str(callback.from_user.id) in db_cache["histories"]: 
+        db_cache["histories"][str(callback.from_user.id)] = []
+        await save_data_to_gist()
     try: await callback.message.delete()
     except Exception: pass
     
     await safe_send_photo(callback.message.chat.id, "1.jpg", "Привет! Я Олег. Задайте ваш вопрос по библиотеке!")
-    await state.set_state(BotStates.user_chat); await send_followup(callback.message.chat.id)
+    await state.set_state(BotStates.user_chat)
+    await send_followup(callback.message.chat.id)
 
 @dp.callback_query(BotStates.choosing_role, F.data == "role_librarian")
 async def process_librarian_role(callback: types.CallbackQuery, state: FSMContext):
@@ -670,8 +700,10 @@ async def process_librarian_role(callback: types.CallbackQuery, state: FSMContex
 async def check_password(message: types.Message, state: FSMContext):
     if message.text == LIBRARIAN_PASS:
         await set_user_role(message.from_user.id, 'librarian')
-        await message.answer("✅ Авторизация успешна. Ждите вопросы.\nКоманды: /report, /send, /add_kb, /bad_answers"); await state.clear()
-    else: await message.answer("⚠ Неверный пароль.")
+        await message.answer("✅ Авторизация успешна и сохранена. Ждите вопросы.\nКоманды: /report, /send, /add_kb, /bad_answers")
+        await state.clear()
+    else: 
+        await message.answer("⚠ Неверный пароль.")
 
 @dp.callback_query(F.data == "show_popular")
 async def show_popular_queries(callback: types.CallbackQuery, state: FSMContext):
@@ -701,7 +733,7 @@ async def message_reply_pop(message: types.Message, text: str, state: FSMContext
     await message.answer(f"Ваш запрос: {text}")
     await process_user_query(message, text, state)
 
-# --- 12. ГЛАВНЫЙ ОБРАБОТЧИК ТЕКСТА ---
+# --- 11. ГЛАВНЫЙ ОБРАБОТЧИК ТЕКСТА ---
 @dp.message(F.text)
 async def global_text_handler(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
@@ -721,20 +753,23 @@ async def global_text_handler(message: types.Message, state: FSMContext):
                 if key in db_cache["escalations"]: 
                     del db_cache["escalations"][key]
                     await save_data_to_gist()
-            except Exception as e: await message.answer(f"⚠ Ошибка отправки: {e}")
-        else: await message.answer("⚠ Связь потеряна.")
+            except Exception as e: 
+                await message.answer(f"⚠ Ошибка отправки: {e}")
+        else: 
+            await message.answer("⚠ Связь потеряна.")
         return
         
-    if await is_user_blocked(user_id): await message.answer("⚠ Вы были заблокированы за нарушение правил общения."); return
+    if await is_user_blocked(user_id): 
+        await message.answer("⚠ Вы были заблокированы за нарушение правил общения.")
+        return
 
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
         await process_user_query(message, message.text, state, is_clarification=True)
         return
 
-    # Проверка умного кэша (мгновенный ответ без картинки ожидания)
     cached_answer = check_smart_cache(message.text)
-    if cached_answer and current_state != BotStates.waiting_clarification.state:
+    if cached_answer:
         case_id = str(uuid.uuid4())[:8]
         db_cache["msg_counter"] = db_cache.get("msg_counter", 0) + 1
         show_fact = (db_cache["msg_counter"] % 4 == 0)
@@ -744,7 +779,7 @@ async def global_text_handler(message: types.Message, state: FSMContext):
 
     await process_user_query(message, message.text, state)
 
-# --- 13. УВЕДОМЛЕНИЕ И ЗАПУСК ---
+# --- 12. УВЕДОМЛЕНИЕ И ЗАПУСК ---
 async def notify_users_on_startup():
     await asyncio.sleep(5) 
     user_ids = [int(uid) for uid in db_cache.get("users", {}).keys()]
@@ -773,9 +808,12 @@ async def main():
     print(f"--> Username бота: @{BOT_USERNAME}", flush=True)
     
     await load_data_from_gist()
-    asyncio.create_task(auto_save_loop()); asyncio.create_task(keep_alive_loop())
+    asyncio.create_task(retry_load_loop())
+    asyncio.create_task(auto_save_loop())
+    asyncio.create_task(keep_alive_loop())
     asyncio.create_task(notify_users_on_startup())
-    await start_web_server(); await dp.start_polling(bot)
+    await start_web_server()
+    await dp.start_polling(bot)
 
 if __name__ == "__main__":
     asyncio.run(main())
