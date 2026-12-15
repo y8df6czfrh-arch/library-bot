@@ -687,7 +687,7 @@ async def show_popular_queries(callback: types.CallbackQuery, state: FSMContext)
         btn_text = query[:35] + "..." if len(query) > 38 else query
         builder.button(text=f"{btn_text} ({count})", callback_data=f"pop_{i}")
     builder.adjust(1)
-    await callback.message.answer("⬆ САМЫЕ ЧАСТЫЕ ВОПРОСЫ ⬆", reply_markup=builder.as_markup())
+    await callback.message.answer("🥶 САМЫЕ ЧАСТЫЕ ВОПРОСЫ", reply_markup=builder.as_markup())
 
 @dp.callback_query(F.data.startswith("pop_"))
 async def process_popular_click(callback: types.CallbackQuery, state: FSMContext):
