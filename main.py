@@ -224,10 +224,10 @@ def get_photo(filename: str) -> FSInputFile:
 async def send_followup(chat_id: int, with_fact: bool = False):
     try:
         builder = InlineKeyboardBuilder()
-        builder.button(text="ПОПУЛЯРНЫЕ ВОПРОСЫ", callback_data="show_popular")
+        builder.button(text="🥶 ПОПУЛЯРНЫЕ ВОПРОСЫ", callback_data="show_popular")
         text = "Задайте ваш вопрос!"
         if with_fact:
-            text += f"\n\n💡 **Вы знали?**\n{random.choice(FACTS)}"
+            text += f"\n\n🤔 **Вы знали?**\n{random.choice(FACTS)}"
         await bot.send_message(chat_id, text, reply_markup=builder.as_markup(), parse_mode="Markdown")
     except Exception: pass
 
@@ -246,7 +246,7 @@ def get_feedback_keyboard(case_id: str):
     builder = InlineKeyboardBuilder()
     builder.button(text="👍", callback_data=f"fb_good_{case_id}")
     builder.button(text="👎", callback_data=f"fb_bad_{case_id}")
-    builder.button(text="👨‍💻 Позвать библиотекаря", callback_data="call_lib")
+    builder.button(text="🧐 Позвать библиотекаря", callback_data="call_lib")
     builder.adjust(2, 1)
     return builder.as_markup()
 
@@ -624,8 +624,8 @@ async def cmd_start(message: types.Message, state: FSMContext):
 
     await state.clear()
     builder = InlineKeyboardBuilder()
-    builder.button(text="👨‍🎓 Я студент", callback_data="role_user")
-    builder.button(text="📚 Я библиотекарь", callback_data="role_librarian")
+    builder.button(text="🤫 Я студент", callback_data="role_user")
+    builder.button(text="🧐 Я библиотекарь", callback_data="role_librarian")
     
     # Первая картинка в приветствии
     try:
@@ -715,7 +715,7 @@ async def global_text_handler(message: types.Message, state: FSMContext):
         target_id = db_cache.get("escalations", {}).get(key)
         if target_id:
             try:
-                await bot.send_message(target_id, f"👨‍💻 **Ответ библиотекаря:**\n\n{message.text}")
+                await bot.send_message(target_id, f"🧐 **Ответ библиотекаря:**\n\n{message.text}")
                 await send_followup(target_id)
                 await message.answer("✅ Отправлено студенту!")
                 if key in db_cache["escalations"]: 
