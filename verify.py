@@ -11,8 +11,8 @@ def compute_hash(record_without_hash: dict) -> str:
 
 def verify_logs():
     if not os.path.exists(LOG_FILE):
-        print("Файл журнала не найден.")
-        return
+        print("[ИНФО] Файл журнала ещё не создан (0 записей). Целостность не нарушена.")
+        return True
 
     expected_prev_hash = GENESIS_HASH
     line_number = 0
@@ -23,20 +23,36 @@ def verify_logs():
             if not line:
                 continue
             line_number += 1
-            record = json.loads(line)
-            
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as e:
+                print(f"[ОШИБКА] Строка {line_number}: повреждён JSON ({e}).")
+                return False
+
+            if "hash" not in record or "prev_hash" not in record:
+                print(f"[ОШИБКА] Строка {line_number}: отсутствуют обязательные поля.")
+                return False
+
             if record["prev_hash"] != expected_prev_hash:
-                print(f"[ОШИБКА] Нарушена целостность на строке {line_number} (prev_hash).")
-                return
-            
-            actual_hash = compute_hash({k: v for k, v in record.items() if k != "hash"})
-            if record["hash"] != actual_hash:
-                print(f"[ОШИБКА] Нарушена целостность на строке {line_number} (hash изменен).")
-                return
-                
-            expected_prev_hash = record["hash"]
+                print(f"[НАРУШЕНИЕ ЦЕЛОСТНОСТИ] Строка {line_number}: не совпадает prev_hash.")
+                return False
+
+            recorded_hash = record["hash"]
+            body = {k: v for k, v in record.items() if k != "hash"}
+            actual_hash = compute_hash(body)
+
+            if recorded_hash != actual_hash:
+                print(f"[НАРУШЕНИЕ ЦЕЛОСТНОСТИ] Строка {line_number}: содержимое изменено.")
+                return False
+
+            expected_prev_hash = recorded_hash
+
+    if line_number == 0:
+        print("[ИНФО] Файл журнала пуст (0 записей). Нарушений нет.")
+        return True
 
     print(f"[OK] Целостность журнала подтверждена. Проверено записей: {line_number}.")
+    return True
 
 if __name__ == "__main__":
     verify_logs()
