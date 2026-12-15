@@ -1155,7 +1155,7 @@ async def check_password(message: types.Message, state: FSMContext):
         if ok:
             await message.answer(
                 "✅ Авторизация успешна и сохранена. Ждите вопросы.\n"
-                "Команды: /report, /verify, /bad_answers, /add_kb"
+                "Команды: /report, /verify, /bad_answers"
             )
             await state.clear()
         else:
