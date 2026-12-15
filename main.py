@@ -583,26 +583,6 @@ async def cmd_send(message: types.Message):
     except Exception as e:
         await message.answer(f"❌ Ошибка: {e}")
 
-@dp.message(Command("add_kb"))
-async def cmd_add_kb(message: types.Message):
-    role = await get_user_role(message.from_user.id)
-    if role != 'librarian': return
-    
-    parts = message.text.split("|")
-    if len(parts) != 2:
-        await message.answer("⚠️ Формат: `/add_kb Вопрос | Ответ`")
-        return
-    
-    q = parts[0].replace("/add_kb", "").strip()
-    a = parts[1].strip()
-    
-    custom_kb = db_cache.setdefault("custom_kb", [])
-    custom_kb.append({"question": q, "answer": a})
-    
-    rebuild_kb()
-    await save_data_to_gist()
-    await message.answer(f"✅ Добавлено в базу знаний!\n\nВ: {q}\nО: {a}")
-
 @dp.message(Command("bad_answers"))
 async def cmd_bad_answers(message: types.Message):
     role = await get_user_role(message.from_user.id)
@@ -671,7 +651,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
 async def cmd_logout(message: types.Message, state: FSMContext):
     await set_user_role(message.from_user.id, None)
     await state.clear()
-    await message.answer("🚪 Вы вышли из аккаунта. Нажмите /start.")
+    await message.answer("⚠ Вы вышли из аккаунта. Нажмите /start.")
 
 @dp.callback_query(BotStates.choosing_role, F.data == "role_user")
 async def process_user_role(callback: types.CallbackQuery, state: FSMContext):
@@ -700,7 +680,7 @@ async def process_librarian_role(callback: types.CallbackQuery, state: FSMContex
 async def check_password(message: types.Message, state: FSMContext):
     if message.text == LIBRARIAN_PASS:
         await set_user_role(message.from_user.id, 'librarian')
-        await message.answer("✅ Авторизация успешна и сохранена. Ждите вопросы.\nКоманды: /report, /send, /add_kb, /bad_answers")
+        await message.answer("✅ Авторизация успешна и сохранена. Ждите вопросы.\nКоманды: /report, /send, /bad_answers")
         await state.clear()
     else: 
         await message.answer("⚠ Неверный пароль.")
