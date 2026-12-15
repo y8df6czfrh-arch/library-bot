@@ -10,7 +10,7 @@ import random
 from os import getenv
 from dotenv import load_dotenv
 
-import aiohttp 
+import aiohttp
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -18,7 +18,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.types import (
-    InlineQuery, InlineQueryResultArticle, InputTextMessageContent, 
+    InlineQuery, InlineQueryResultArticle, InputTextMessageContent,
     InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
 )
 from openai import AsyncOpenAI
@@ -33,14 +33,14 @@ load_dotenv()
 bot = Bot(token=getenv("TG_TOKEN"))
 dp = Dispatcher(storage=MemoryStorage())
 
-# Нефункциональное требование: ответ не дольше 15 секунд
+# Клиент Groq. Таймаут 12 сек — по ТЗ ответ не должен превышать 15 сек.
 client = AsyncOpenAI(
     base_url="https://api.groq.com/openai/v1",
     api_key=getenv("GROQ_API_KEY"),
-    timeout=15.0
+    timeout=12.0
 )
 
-MODEL_NAME = "openai/gpt-oss-20b" 
+MODEL_NAME = "openai/gpt-oss-20b"
 LIBRARIAN_PASS = getenv("LIBRARIAN_PASSWORD", "admin123")
 GITHUB_TOKEN = getenv("GITHUB_TOKEN")
 GIST_ID = getenv("GIST_ID")
@@ -48,10 +48,16 @@ GIST_FILENAME = "bot_data.json"
 RENDER_URL = getenv("RENDER_EXTERNAL_URL")
 
 db_cache = {}
-db_is_loaded = False 
-user_popular_cache = {} 
+db_is_loaded = False
+user_popular_cache = {}
 BOT_USERNAME = ""
-photo_cache = {}
+photo_cache = {}  # кэш file_id картинок
+
+# Список коротких бессмысленных слов-междометий (без матов).
+GIBBERISH_WORDS = {
+    "лол", "кек", "ахах", "хех", "ахаха", "лмао", "рофл", "азаза",
+    "пук", "олол", "фак", "ржу", "ыыы", "ааа", "эээ", "кекек", "ахахах"
+}
 
 FACTS = [
     "Вы знали, что МГТУ им. Н. Э. Баумана начинался как ремесленные классы при приюте для сирот (Московском воспитательном доме) и получил статус Ремесленного учебного заведения в 1830 году?",
@@ -88,12 +94,16 @@ except Exception as e:
 KB_LIST = []
 KB_TEXT = ""
 
+
 def rebuild_kb():
+    """Собирает полную базу знаний (BASE_KB + custom_kb) и готовит текст для промпта."""
     global KB_LIST, KB_TEXT
     custom_kb = db_cache.get("custom_kb", [])
     full_kb = BASE_KB + custom_kb
-    KB_LIST = [item['question'].strip().lower() for item in full_kb]
+
+    KB_LIST = [item["question"].strip().lower() for item in full_kb]
     KB_TEXT = "\n".join([f"В: {item['question']}\nО: {item['answer']}" for item in full_kb])
+
 
 class BotStates(StatesGroup):
     choosing_role = State()
@@ -101,22 +111,50 @@ class BotStates(StatesGroup):
     user_chat = State()
     waiting_clarification = State()
 
+
 # --- 2. РАБОТА С GIST ---
+
 def get_default_cache():
+    """Шаблон структуры базы, если Gist пуст или отсутствует."""
     return {
-        "users": {}, "histories": {}, "escalations": {}, "warnings": {}, 
+        "users": {}, "histories": {}, "escalations": {}, "warnings": {},
         "blocked": [], "popular_queries": {}, "custom_kb": [], "bad_ratings": {},
-        "msg_counter": 0
+        "msg_counter": 0,
+        "logs_lines": []  # дубликат журнала событий для переживания перезапуска Render
     }
 
+
+def restore_logs_from_gist():
+    """Восстанавливает локальный logs.jsonl из db_cache['logs_lines'], если он пропал."""
+    lines = db_cache.get("logs_lines", [])
+    if not lines:
+        return
+
+    local_lines = []
+    if os.path.exists("logs.jsonl"):
+        with open("logs.jsonl", "r", encoding="utf-8") as f:
+            local_lines = [l.strip() for l in f if l.strip()]
+
+    # Если локальный журнал короче, чем в Gist, — восстанавливаем полностью
+    if len(local_lines) < len(lines):
+        with open("logs.jsonl", "w", encoding="utf-8") as f:
+            for l in lines:
+                f.write(l + "\n")
+
+
 async def load_data_from_gist():
+    """Загружает состояние из GitHub Gist с 5 попытками."""
     global db_cache, db_is_loaded
+
     if not GITHUB_TOKEN or not GIST_ID:
-        db_cache = get_default_cache(); db_is_loaded = True; rebuild_kb(); return
+        db_cache = get_default_cache()
+        db_is_loaded = True
+        rebuild_kb()
+        return
 
     url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
-    
+
     for attempt in range(5):
         try:
             timeout = aiohttp.ClientTimeout(total=15)
@@ -126,31 +164,55 @@ async def load_data_from_gist():
                         data = await response.json()
                         content_str = data["files"].get(GIST_FILENAME, {}).get("content", "")
                         if content_str and content_str.strip() != "{}":
-                            try: db_cache = json.loads(content_str)
-                            except: db_cache = get_default_cache()
-                        else: db_cache = get_default_cache()
+                            try:
+                                db_cache = json.loads(content_str)
+                            except Exception:
+                                db_cache = get_default_cache()
+                        else:
+                            db_cache = get_default_cache()
                         db_is_loaded = True
                         break
                     else:
-                        print(f"DEBUG: Gist load status {response.status} (попытка {attempt+1})", flush=True)
+                        print(f"DEBUG: Gist load status {response.status} (попытка {attempt + 1})", flush=True)
         except Exception as e:
-            print(f"DEBUG: Gist load error: {e} (попытка {attempt+1})", flush=True)
+            print(f"DEBUG: Gist load error: {e} (попытка {attempt + 1})", flush=True)
         await asyncio.sleep(2)
     else:
         print("🚨 DEBUG: Не удалось загрузить Gist после 5 попыток!", flush=True)
         db_cache = get_default_cache()
         db_is_loaded = False
-    
+
+    # Дополняем отсутствующие ключи значениями по умолчанию
     for key, val in get_default_cache().items():
-        if key not in db_cache: db_cache[key] = val
+        if key not in db_cache:
+            db_cache[key] = val
+
+    # Миграция старых записей bad_ratings (были строками или без поля "answer")
+    bad = db_cache.get("bad_ratings", {})
+    for cid, val in list(bad.items()):
+        if isinstance(val, str):
+            bad[cid] = {
+                "question": val,
+                "answer": "Ответ не сохранён (запись сделана до обновления)",
+                "reason": "не указана"
+            }
+        elif isinstance(val, dict) and "answer" not in val:
+            val["answer"] = "Ответ не сохранён (запись сделана до обновления)"
+
+    restore_logs_from_gist()
     rebuild_kb()
 
+
 async def save_data_to_gist():
-    if not db_is_loaded or not GITHUB_TOKEN or not GIST_ID: return
+    """Отправляет db_cache в Gist (PATCH)."""
+    if not db_is_loaded or not GITHUB_TOKEN or not GIST_ID:
+        return
+
     url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
     content_str = json.dumps(db_cache, ensure_ascii=False, indent=2)
     payload = {"files": {GIST_FILENAME: {"content": content_str}}}
+
     try:
         timeout = aiohttp.ClientTimeout(total=10)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -160,82 +222,124 @@ async def save_data_to_gist():
     except Exception as e:
         print(f"DEBUG: Исключение при сохранении Gist: {e}", flush=True)
 
+
+def log_and_save(category: str, action: str, case_id: str = "case_1", response_time: float = 0.0):
+    """Пишет событие в локальный logs.jsonl, дублирует строку в Gist и запускает сохранение."""
+    line = log_event(category, action, case_id, response_time)
+    db_cache.setdefault("logs_lines", []).append(line)
+    try:
+        asyncio.create_task(save_data_to_gist())
+    except RuntimeError:
+        pass
+
+
 async def auto_save_loop():
     while True:
         await asyncio.sleep(15)
         await save_data_to_gist()
 
+
 async def keep_alive_loop():
-    if not RENDER_URL: return
+    """Пингует сам себя, чтобы бесплатный Render не засыпал."""
+    if not RENDER_URL:
+        return
     while True:
         await asyncio.sleep(600)
         try:
             async with aiohttp.ClientSession() as session:
                 await session.get(RENDER_URL)
-        except Exception: pass
+        except Exception:
+            pass
+
 
 async def retry_load_loop():
+    """Если стартовая загрузка из Gist не удалась — повторяем каждые 5 сек."""
     while not db_is_loaded:
         await asyncio.sleep(5)
         await load_data_from_gist()
 
+
 # --- 3. ОБЕРТКИ И УМНЫЙ КЭШ ---
-async def get_user_role(user_id: int) -> str | None: 
+
+async def get_user_role(user_id: int) -> str | None:
     return db_cache.get("users", {}).get(str(user_id))
 
-async def set_user_role(user_id: int, role: str): 
+
+async def set_user_role(user_id: int, role: str):
     db_cache.setdefault("users", {})[str(user_id)] = role
     await save_data_to_gist()
 
-async def get_history(user_id: int) -> list: 
+
+async def get_history(user_id: int) -> list:
+    """Последние 4 сообщения диалога, отфильтрованные от битых записей."""
     hist = db_cache.get("histories", {}).get(str(user_id), [])[-4:]
     return [msg for msg in hist if isinstance(msg, dict) and "role" in msg and "content" in msg]
+
 
 async def add_history(user_id: int, role: str, content: str):
     db_cache.setdefault("histories", {}).setdefault(str(user_id), []).append({"role": role, "content": content})
     if len(db_cache["histories"][str(user_id)]) > 10:
         db_cache["histories"][str(user_id)] = db_cache["histories"][str(user_id)][-10:]
 
-async def get_active_librarians() -> list: 
-    return [int(uid) for uid, role in db_cache.get("users", {}).items() if role == 'librarian']
 
-async def is_user_blocked(user_id: int) -> bool: 
+async def get_active_librarians() -> list:
+    return [int(uid) for uid, role in db_cache.get("users", {}).items() if role == "librarian"]
+
+
+async def is_user_blocked(user_id: int) -> bool:
     return user_id in db_cache.get("blocked", [])
+
 
 async def add_warning(user_id: int) -> int:
     warnings = db_cache.setdefault("warnings", {})
     warnings[str(user_id)] = warnings.get(str(user_id), 0) + 1
     return warnings[str(user_id)]
 
+
 async def block_user(user_id: int):
-    if user_id not in db_cache.setdefault("blocked", []): 
+    if user_id not in db_cache.setdefault("blocked", []):
         db_cache["blocked"].append(user_id)
 
+
 def check_smart_cache(user_text: str, cutoff=0.6):
-    if not KB_LIST: return None
-    clean_text = re.sub(r'[^\w\s]', '', user_text.strip().lower())
-    clean_kb = [re.sub(r'[^\w\s]', '', q) for q in KB_LIST]
-    
+    """F2 + экономия лимитов: ищет ответ в kb.json без обращения к нейросети."""
+    if not KB_LIST:
+        return None
+
+    clean_text = re.sub(r"[^\w\s]", "", user_text.strip().lower())
+    clean_kb = [re.sub(r"[^\w\s]", "", q) for q in KB_LIST]
+
     matches = difflib.get_close_matches(clean_text, clean_kb, n=1, cutoff=cutoff)
     if matches:
         matched_q = matches[0]
         custom_kb = db_cache.get("custom_kb", [])
         full_kb = BASE_KB + custom_kb
         for item in full_kb:
-            if re.sub(r'[^\w\s]', '', item['question'].strip().lower()) == matched_q:
-                return item['answer']
+            if re.sub(r"[^\w\s]", "", item["question"].strip().lower()) == matched_q:
+                return item["answer"]
     return None
 
+
 # --- 4. СКРЫТАЯ БИБЛИОТЕКА (ТОП) ---
+
 def update_popular_queries(new_topic: str):
-    if not new_topic or len(new_topic) < 3: return
-    new_topic = new_topic.strip() 
-    
-    blacklist = ["ответ:", "тема:", "library_question", "need_human", "need_clarification", "chit_chat", "off_topic", "profanity", "gibberish", "compliment", "стиль общения", "смайлики"]
-    if any(bad_word in new_topic.lower() for bad_word in blacklist): return
+    """Обновляет счётчик темы: точное/похожее совпадение +1, иначе новая тема."""
+    if not new_topic or len(new_topic) < 3:
+        return
+
+    new_topic = new_topic.strip()
+    blacklist = [
+        "ответ:", "тема:", "library_question", "need_human", "need_clarification",
+        "chit_chat", "off_topic", "profanity", "gibberish", "compliment",
+        "стиль общения", "смайлики"
+    ]
+    if any(bad_word in new_topic.lower() for bad_word in blacklist):
+        return
 
     pq = db_cache.setdefault("popular_queries", {})
-    if not pq: pq[new_topic] = 1; return
+    if not pq:
+        pq[new_topic] = 1
+        return
 
     exact_match = None
     for existing in pq.keys():
@@ -245,16 +349,23 @@ def update_popular_queries(new_topic: str):
 
     if not exact_match:
         matches = difflib.get_close_matches(new_topic, list(pq.keys()), n=1, cutoff=0.85)
-        if matches: exact_match = matches[0]
+        if matches:
+            exact_match = matches[0]
 
-    if exact_match: pq[exact_match] += 1
-    else: pq[new_topic] = 1
+    if exact_match:
+        pq[exact_match] += 1
+    else:
+        pq[new_topic] = 1
+
 
 # --- 5. ВСПОМОГАТЕЛЬНЫЕ ---
+
 def get_photo(filename: str) -> FSInputFile:
     return FSInputFile(f"images/{filename}")
 
+
 async def send_cached_photo(chat_id: int, filename: str, caption: str = "", reply_markup=None, parse_mode=None):
+    """Отправляет фото из кэша file_id, если есть, иначе читает с диска и кэширует."""
     try:
         photo_to_send = photo_cache.get(filename)
         if not photo_to_send:
@@ -276,7 +387,9 @@ async def send_cached_photo(chat_id: int, filename: str, caption: str = "", repl
         except Exception:
             return await bot.send_message(chat_id, caption or " ", reply_markup=reply_markup)
 
+
 async def send_followup(chat_id: int, with_fact: bool = False):
+    """Отправляет «Задайте ваш вопрос!» с кнопкой популярных вопросов и иногда фактом."""
     try:
         builder = InlineKeyboardBuilder()
         builder.button(text="🥶 ПОПУЛЯРНЫЕ ВОПРОСЫ", callback_data="show_popular")
@@ -284,20 +397,27 @@ async def send_followup(chat_id: int, with_fact: bool = False):
         if with_fact:
             text += f"\n\n🤔 **Вы знали?**\n{random.choice(FACTS)}"
         await bot.send_message(chat_id, text, reply_markup=builder.as_markup(), parse_mode="Markdown")
-    except Exception: pass
+    except Exception:
+        pass
+
 
 async def run_live_timer(status_message: types.Message):
+    """Раз в 5 секунд обновляет подпись у сообщения ожидания."""
     seconds = 0
     try:
         while True:
             await asyncio.sleep(5)
             seconds += 5
-            try: 
+            try:
                 await status_message.edit_caption(caption=f"🤓 Обрабатываю запрос... ({seconds} сек.)")
-            except Exception: pass
-    except asyncio.CancelledError: pass
+            except Exception:
+                pass
+    except asyncio.CancelledError:
+        pass
+
 
 def get_feedback_keyboard(case_id: str):
+    """Клавиатура под ответом: 👍, 👎, Позвать библиотекаря."""
     builder = InlineKeyboardBuilder()
     builder.button(text="👍", callback_data=f"fb_good_{case_id}")
     builder.button(text="👎", callback_data=f"fb_bad_{case_id}")
@@ -305,7 +425,9 @@ def get_feedback_keyboard(case_id: str):
     builder.adjust(2, 1)
     return builder.as_markup()
 
+
 async def safe_send_photo(chat_id: int, photo_name: str, caption: str, reply_markup=None):
+    """Отправляет картинку с подписью; если подпись длинная — шлёт отдельным текстом."""
     clean_caption = caption.replace("**", "")
     if len(clean_caption) > 950:
         await send_cached_photo(chat_id, photo_name)
@@ -313,78 +435,99 @@ async def safe_send_photo(chat_id: int, photo_name: str, caption: str, reply_mar
     else:
         await send_cached_photo(chat_id, photo_name, caption=caption, reply_markup=reply_markup)
 
+
 async def send_to_librarian(user_id: int, original_text: str, final_text: str, case_id: str, note: str = "", notify_if_none: bool = True, extra_markup=None):
+    """Пересылает вопрос всем активным библиотекарям и сохраняет связку для Reply."""
     librarians = await get_active_librarians()
     if not librarians:
         if notify_if_none:
             await bot.send_message(user_id, "(Сейчас нет библиотекарей онлайн).")
         return False
-    
+
     history = await get_history(user_id)
-    context_text = "\n".join([f"{'Студент' if m['role']=='user' else 'Олег'}: {m['content']}" for m in history[-3:]])
-    
+    context_text = "\n".join([
+        f"{'Студент' if m['role'] == 'user' else 'Олег'}: {m['content']}"
+        for m in history[-3:]
+    ])
+
     for lib_id in librarians:
         msg_text = f"❓ Вопрос (Кейс {case_id})\n"
         if note:
             msg_text += f"{note}\n"
         msg_text += "\n"
-        if original_text != final_text: msg_text += f"Изначальный запрос: {original_text}\n\n"
+        if original_text != final_text:
+            msg_text += f"Изначальный запрос: {original_text}\n\n"
         msg_text += f"Детали: {final_text}\n\n"
         msg_text += f"--- Контекст ---\n{context_text}\n\nReply для ответа."
-        
+
         try:
             sent_msg = await bot.send_message(chat_id=lib_id, text=msg_text, reply_markup=extra_markup)
             db_cache.setdefault("escalations", {})[f"{lib_id}:{sent_msg.message_id}"] = user_id
-            await save_data_to_gist() 
-        except Exception: return False
+            await save_data_to_gist()
+        except Exception:
+            return False
     return True
 
+
 # --- 6. ПАРСЕР ---
+
 def parse_llm_response(text: str):
+    """Разбирает текстовый ответ нейросети по тегам КАТЕГОРИЯ/ТЕМА/ОТВЕТ/УТОЧНЕНИЕ."""
     text = text.replace("<|constrain|>", "").replace("<|im_end|>", "").strip()
     result = {"category": "off_topic", "topic": "", "answer": "", "need_clarification": False, "clarification_question": ""}
-    if not text: return result
-    
+    if not text:
+        return result
+
     try:
-        cat_m = re.search(r'КАТЕГОРИЯ:\s*([^\n]+)', text, re.IGNORECASE)
+        cat_m = re.search(r"КАТЕГОРИЯ:\s*([^\n]+)", text, re.IGNORECASE)
         if cat_m:
             c = cat_m.group(1).strip().lower()
-            if any(k in c for k in ["library", "библиотек"]): result["category"] = "library_question"
-            elif any(k in c for k in ["compl", "комплимент", "похвал", "приятн"]): result["category"] = "compliment"
-            elif any(k in c for k in ["chit", "общен", "бесед", "светск", "привет"]): result["category"] = "chit_chat"
-            elif any(k in c for k in ["human", "человек", "заявк", "эскал", "жалоб"]): result["category"] = "need_human"
-            elif any(k in c for k in ["clar", "уточн"]): result["category"] = "need_clarification"
-            elif any(k in c for k in ["profa", "мат", "цензур", "оскорб", "брань", "ругат", "нарушен"]): result["category"] = "profanity"
-            elif any(k in c for k in ["gibb", "бессмысл", "бред", "спам", "набор букв", "мусор"]): result["category"] = "gibberish"
-            else: result["category"] = "off_topic"
-            
-        top_m = re.search(r'ТЕМА:\s*([^\n]+)', text, re.IGNORECASE)
-        if top_m and top_m.group(1).strip().lower() not in ["", "нет", "пусто", "-"]: 
+            if any(k in c for k in ["library", "библиотек"]):
+                result["category"] = "library_question"
+            elif any(k in c for k in ["compl", "комплимент", "похвал", "приятн"]):
+                result["category"] = "compliment"
+            elif any(k in c for k in ["chit", "общен", "бесед", "светск", "привет"]):
+                result["category"] = "chit_chat"
+            elif any(k in c for k in ["human", "человек", "заявк", "эскал", "жалоб"]):
+                result["category"] = "need_human"
+            elif any(k in c for k in ["clar", "уточн"]):
+                result["category"] = "need_clarification"
+            elif any(k in c for k in ["profa", "мат", "цензур", "оскорб", "брань", "ругат", "нарушен"]):
+                result["category"] = "profanity"
+            elif any(k in c for k in ["gibb", "бессмысл", "бред", "спам", "набор букв", "мусор"]):
+                result["category"] = "gibberish"
+            else:
+                result["category"] = "off_topic"
+
+        top_m = re.search(r"ТЕМА:\s*([^\n]+)", text, re.IGNORECASE)
+        if top_m and top_m.group(1).strip().lower() not in ["", "нет", "пусто", "-"]:
             result["topic"] = top_m.group(1).strip()
-            
-        ans_m = re.search(r'ОТВЕТ:\s*(.*)', text, re.IGNORECASE | re.DOTALL)
-        if ans_m: 
+
+        ans_m = re.search(r"ОТВЕТ:\s*(.*)", text, re.IGNORECASE | re.DOTALL)
+        if ans_m:
             ans_text = ans_m.group(1).strip()
-            ans_text = re.split(r'УТОЧНЕНИЕ:', ans_text, flags=re.IGNORECASE)[0].strip()
-            ans_text = re.sub(r'(?i)ОТВЕТ:\s*', '', ans_text).strip(" .")
+            ans_text = re.split(r"УТОЧНЕНИЕ:", ans_text, flags=re.IGNORECASE)[0].strip()
+            ans_text = re.sub(r"(?i)ОТВЕТ:\s*", "", ans_text).strip(" .")
             result["answer"] = ans_text
         else:
-            clean = re.sub(r'КАТЕГОРИЯ:\s*.*?\n', '', text, flags=re.IGNORECASE)
-            clean = re.sub(r'ТЕМА:\s*.*?\n', '', clean, flags=re.IGNORECASE)
-            clean = re.sub(r'УТОЧНЕНИЕ:\s*.*?\n', '', clean, flags=re.IGNORECASE)
-            clean = re.sub(r'(?i)ОТВЕТ:\s*', '', clean)
+            clean = re.sub(r"КАТЕГОРИЯ:\s*.*?\n", "", text, flags=re.IGNORECASE)
+            clean = re.sub(r"ТЕМА:\s*.*?\n", "", clean, flags=re.IGNORECASE)
+            clean = re.sub(r"УТОЧНЕНИЕ:\s*.*?\n", "", clean, flags=re.IGNORECASE)
+            clean = re.sub(r"(?i)ОТВЕТ:\s*", "", clean)
             result["answer"] = clean.strip(" .")
-            
-        clar_m = re.search(r'УТОЧНЕНИЕ:\s*([^\n]+)', text, re.IGNORECASE)
+
+        clar_m = re.search(r"УТОЧНЕНИЕ:\s*([^\n]+)", text, re.IGNORECASE)
         if clar_m and clar_m.group(1).strip().lower() not in ["", "нет", "пусто", "-"]:
             result["need_clarification"] = True
             result["clarification_question"] = clar_m.group(1).strip()
-            
+
     except Exception:
         result["answer"] = text.strip(" .")
     return result
 
+
 # --- 7. ОСНОВНАЯ ЛОГИКА ---
+# ⚠️ Эта функция оставлена ДОСЛОВНО в том виде, в котором её прислал пользователь.
 async def process_user_query(message: types.Message, user_text: str, state: FSMContext, is_clarification: bool = False):
     user_id = message.from_user.id
     case_id = str(uuid.uuid4())[:8]
@@ -558,14 +701,19 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     await send_followup(message.chat.id, show_fact)
 
+
 # --- 8. ХЭНДЛЕРЫ КНОПОК ---
+
 @dp.callback_query(F.data.startswith("fb_good_"))
 async def fb_good(callback: types.CallbackQuery):
+    """Пользователь поставил 👍 — просто убираем клавиатуру и говорим спасибо."""
     await callback.answer("Спасибо за оценку! 😊")
     await callback.message.edit_reply_markup(reply_markup=None)
 
+
 @dp.callback_query(F.data.startswith("fb_bad_"))
 async def fb_bad(callback: types.CallbackQuery):
+    """Пользователь нажал 👎 — показываем кнопки с причинами."""
     case_id = callback.data.split("_")[2]
     builder = InlineKeyboardBuilder()
     for code, text in BAD_REASONS.items():
@@ -574,41 +722,51 @@ async def fb_bad(callback: types.CallbackQuery):
     await callback.message.edit_reply_markup(reply_markup=builder.as_markup())
     await callback.answer("Что именно не понравилось?")
 
+
 @dp.callback_query(F.data.startswith("bad_reason_"))
 async def fb_bad_reason(callback: types.CallbackQuery):
+    """Пользователь выбрал причину дизлайка — сохраняем вопрос, ответ и причину."""
     parts = callback.data.split("_")
     if len(parts) < 4:
         await callback.answer("Ошибка")
         return
+
     case_id = parts[2]
     reason_code = parts[3]
     reason_text = BAD_REASONS.get(reason_code, "Другое")
-    
+
     user_id = callback.from_user.id
     bad_ratings = db_cache.setdefault("bad_ratings", {})
     user_hist = db_cache.get("histories", {}).get(str(user_id), [])
-    
+
     # Ответ бота берём прямо из сообщения, на котором нажали 👎
     last_bot_msg = callback.message.text or callback.message.caption or ""
     if not last_bot_msg:
-        last_bot_msg = next((m["content"] for m in reversed(user_hist) if m["role"] == "assistant"), "Ответ не найден")
-    
+        last_bot_msg = next(
+            (m["content"] for m in reversed(user_hist) if m["role"] == "assistant"),
+            "Ответ не найден"
+        )
+
     # Вопрос берём последний из истории пользователя
-    last_user_msg = next((m["content"] for m in reversed(user_hist) if m["role"] == "user"), "Неизвестный вопрос")
-    
+    last_user_msg = next(
+        (m["content"] for m in reversed(user_hist) if m["role"] == "user"),
+        "Неизвестный вопрос"
+    )
+
     bad_ratings[case_id] = {
         "question": last_user_msg,
         "answer": last_bot_msg,
-        "reason": reason_text
+        "reason": reason_text,
+        "user_id": user_id
     }
     await save_data_to_gist()
-    
+
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Спасибо! Отзыв передан библиотекарю.")
-    
+
     builder = InlineKeyboardBuilder()
-    builder.button(text="😑 Ответ чат-бота", callback_data=f"show_bot_ans_{case_id}")
-    
+    builder.button(text="🤖 Ответ чат-бота", callback_data=f"show_bot_ans_{case_id}")
+
     # В уведомлении оставляем вопрос и причину, а ответ бота будет по кнопке
     note = f"👎 Дизлайк (причина: {reason_text})"
     await send_to_librarian(
@@ -617,47 +775,60 @@ async def fb_bad_reason(callback: types.CallbackQuery):
         notify_if_none=False,
         extra_markup=builder.as_markup()
     )
-    log_event(category="жалоба", action="передал человеку", case_id=case_id)
+
+    log_and_save(category="жалоба", action="передал человеку", case_id=case_id)
+
 
 @dp.callback_query(F.data.startswith("show_bot_ans_"))
 async def show_bot_answer(callback: types.CallbackQuery):
+    """Библиотекарь нажал «Ответ чат-бота» — показываем ответ Олега на тот вопрос."""
     case_id = callback.data.replace("show_bot_ans_", "")
     bad = db_cache.get("bad_ratings", {})
     data = bad.get(case_id)
-    
+
     if not data:
         await callback.answer("Запись не найдена", show_alert=True)
         return
-    
+
     if isinstance(data, dict):
-        a = data.get("answer", "Ответ не сохранён")
+        a = data.get("answer") or "Ответ не сохранён (запись сделана до обновления)"
     else:
-        a = "Ответ не сохранён"
-    
+        a = "Ответ не сохранён (запись сделана до обновления)"
+
     await callback.answer()
     await callback.message.answer(f"🤖 Ответ чат-бота:\n{a}")
 
+
 @dp.callback_query(F.data == "call_lib")
 async def call_lib(callback: types.CallbackQuery, state: FSMContext):
+    """Кнопка «Позвать библиотекаря» — пересылаем последний вопрос библиотекарю."""
     await callback.answer()
     user_id = callback.from_user.id
-    
+
     user_hist = db_cache.get("histories", {}).get(str(user_id), [])
-    last_q = next((m["content"] for m in reversed(user_hist) if m["role"] == "user"), "Без вопроса")
-    
+    last_q = next(
+        (m["content"] for m in reversed(user_hist) if m["role"] == "user"),
+        "Без вопроса"
+    )
+
     case_id = str(uuid.uuid4())[:8]
     await callback.message.answer("✅ Я передал ваш последний вопрос библиотекарю. Ожидайте ответа.")
     await send_to_librarian(user_id, last_q, last_q, case_id)
-    log_event(category="заявка", action="передал человеку", case_id=case_id)
+    log_and_save(category="заявка", action="передал человеку", case_id=case_id)
     await callback.message.edit_reply_markup(reply_markup=None)
 
+
 # --- 9. КОМАНДЫ БИБЛИОТЕКАРЯ ---
+
 @dp.message(Command("report"))
 async def cmd_report(message: types.Message):
+    """F7: сводка по журналу — сколько обращений по категориям и сколько передано человеку."""
     role = await get_user_role(message.from_user.id)
-    if role != 'librarian':
+    if role != "librarian":
         await message.answer("⛔ Команда доступна только библиотекарю.")
         return
+
+    restore_logs_from_gist()
 
     if not os.path.exists("logs.jsonl"):
         await message.answer("📊 Журнал событий пока пуст.")
@@ -677,6 +848,7 @@ async def cmd_report(message: types.Message):
                 rec = json.loads(line)
             except Exception:
                 continue
+
             total += 1
             cat = rec.get("category", "неизвестно")
             act = rec.get("action", "неизвестно")
@@ -686,39 +858,50 @@ async def cmd_report(message: types.Message):
             categories[cat] = categories.get(cat, 0) + 1
             actions[act] = actions.get(act, 0) + 1
 
+    if total == 0:
+        await message.answer("📊 Журнал событий пока пуст.")
+        return
+
     cat_str = "\n".join([f"- {k}: {v}" for k, v in sorted(categories.items(), key=lambda x: -x[1])])
     act_str = "\n".join([f"- {k}: {v}" for k, v in sorted(actions.items(), key=lambda x: -x[1])])
     avg_time = round(sum(times) / len(times), 2) if times else 0
 
     report = (
-        f"Сводка по журналу (F7):**\n"
+        f"📊 **Сводка по журналу (F7):**\n"
         f"Всего записей: {total}\n"
         f"Среднее время ответа: {avg_time} сек.\n\n"
-        f"По категориям:**\n{cat_str}\n\n"
-        f"По действиям:**\n{act_str}"
+        f"📂 **По категориям:**\n{cat_str}\n\n"
+        f"⚙️ **По действиям:**\n{act_str}"
     )
     await message.answer(report)
 
+
 @dp.message(Command("verify"))
 async def cmd_verify(message: types.Message):
+    """F6: проверка целостности хэш-цепочки журнала."""
     role = await get_user_role(message.from_user.id)
-    if role != 'librarian':
+    if role != "librarian":
         return
+
+    restore_logs_from_gist()
     ok = verify_logs()
     await message.answer("✅ Журнал целостен." if ok else "❌ Обнаружено нарушение целостности журнала!")
 
+
 @dp.message(Command("bad_answers"))
 async def cmd_bad_answers(message: types.Message):
+    """Список вопросов с дизлайками и кнопкой «Ответ чат-бота»."""
     role = await get_user_role(message.from_user.id)
-    if role != 'librarian': return
-    
+    if role != "librarian":
+        return
+
     bad = db_cache.get("bad_ratings", {})
     if not bad:
         await message.answer("🎉 Пока нет плохих оценок!")
         return
-    
+
     await message.answer("👎 **Вопросы с плохими ответами (требуют внимания):**")
-    
+
     for case_id, data in list(bad.items())[-10:]:
         if isinstance(data, dict):
             q = data.get("question", "Неизвестный вопрос")
@@ -726,14 +909,17 @@ async def cmd_bad_answers(message: types.Message):
         else:
             q = str(data)
             r = "не указана"
-        
+
         builder = InlineKeyboardBuilder()
         builder.button(text="🤖 Ответ чат-бота", callback_data=f"show_bot_ans_{case_id}")
         await message.answer(f"❓ Вопрос: {q}\nПричина: {r}", reply_markup=builder.as_markup())
 
+
 # --- 10. ОСТАЛЬНЫЕ ХЭНДЛЕРЫ ---
+
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: types.Message, state: FSMContext):
+    """Выход из режима уточнения книги."""
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
         await state.set_state(BotStates.user_chat)
@@ -742,20 +928,29 @@ async def cmd_cancel(message: types.Message, state: FSMContext):
     else:
         await message.answer("Вам нечего отменять.")
 
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
+    """Старт: приветствие с картинкой 1.jpg и выбор роли."""
     user_id = message.from_user.id
-    if await is_user_blocked(user_id): 
+    if await is_user_blocked(user_id):
         await message.answer("⛔ Вы были заблокированы.")
         return
-        
+
     role = await get_user_role(user_id)
-    if role == 'librarian': 
-        await message.answer("Вы авторизованы как Библиотекарь.\nДоступные команды: /report, /verify, /bad_answers, /logout")
+    if role == "librarian":
+        await message.answer(
+            "Вы авторизованы как Библиотекарь.\n"
+            "Доступные команды: /report, /verify, /bad_answers, /logout"
+        )
         await state.clear()
         return
-    elif role == 'user':
-        await safe_send_photo(message.chat.id, "1.jpg", "Привет! Я Олег — твой ИИ-помощник библиотеки МГТУ им. Баумана. Задай любой вопрос по библиотеке!")
+
+    elif role == "user":
+        await safe_send_photo(
+            message.chat.id, "1.jpg",
+            "Привет! Я Олег — твой ИИ-помощник библиотеки МГТУ им. Баумана. Задай любой вопрос по библиотеке!"
+        )
         await state.set_state(BotStates.user_chat)
         await send_followup(message.chat.id)
         return
@@ -764,7 +959,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
     builder = InlineKeyboardBuilder()
     builder.button(text="🤫 Я студент", callback_data="role_user")
     builder.button(text="🧐 Я библиотекарь", callback_data="role_librarian")
-    
+
     try:
         await send_cached_photo(
             message.chat.id, "1.jpg",
@@ -780,49 +975,69 @@ async def cmd_start(message: types.Message, state: FSMContext):
         )
     await state.set_state(BotStates.choosing_role)
 
+
 @dp.message(Command("logout"))
 async def cmd_logout(message: types.Message, state: FSMContext):
+    """Выход из роли (сбрасывает роль в Gist)."""
     await set_user_role(message.from_user.id, None)
     await state.clear()
     await message.answer("⚠ Вы вышли из аккаунта. Нажмите /start.")
 
+
 @dp.callback_query(BotStates.choosing_role, F.data == "role_user")
 async def process_user_role(callback: types.CallbackQuery, state: FSMContext):
+    """Пользователь выбрал роль студента."""
     await callback.answer()
-    await set_user_role(callback.from_user.id, 'user')
-    if "histories" in db_cache and str(callback.from_user.id) in db_cache["histories"]: 
+    await set_user_role(callback.from_user.id, "user")
+    if "histories" in db_cache and str(callback.from_user.id) in db_cache["histories"]:
         db_cache["histories"][str(callback.from_user.id)] = []
         await save_data_to_gist()
-    try: await callback.message.delete()
-    except Exception: pass
-    
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+
     await safe_send_photo(callback.message.chat.id, "1.jpg", "Привет! Я Олег. Задайте ваш вопрос по библиотеке!")
     await state.set_state(BotStates.user_chat)
     await send_followup(callback.message.chat.id)
 
+
 @dp.callback_query(BotStates.choosing_role, F.data == "role_librarian")
 async def process_librarian_role(callback: types.CallbackQuery, state: FSMContext):
+    """Пользователь выбрал роль библиотекаря — просим пароль."""
     await callback.answer()
-    try: await callback.message.edit_caption(caption="Введите пароль библиотекаря:")
-    except Exception: 
-        try: await callback.message.edit_text("Введите пароль библиотекаря:")
-        except Exception: await callback.message.answer("Введите пароль библиотекаря:")
+    try:
+        await callback.message.edit_caption(caption="Введите пароль библиотекаря:")
+    except Exception:
+        try:
+            await callback.message.edit_text("Введите пароль библиотекаря:")
+        except Exception:
+            await callback.message.answer("Введите пароль библиотекаря:")
     await state.set_state(BotStates.waiting_password)
+
 
 @dp.message(BotStates.waiting_password)
 async def check_password(message: types.Message, state: FSMContext):
+    """Проверка пароля библиотекаря. Роль сохраняется в Gist мгновенно."""
     if message.text == LIBRARIAN_PASS:
-        await set_user_role(message.from_user.id, 'librarian')
-        await message.answer("✅ Авторизация успешна и сохранена. Ждите вопросы.\nКоманды: /report, /verify, /bad_answers")
+        await set_user_role(message.from_user.id, "librarian")
+        await message.answer(
+            "✅ Авторизация успешна и сохранена. Ждите вопросы.\n"
+            "Команды: /report, /verify, /bad_answers"
+        )
         await state.clear()
-    else: 
+    else:
         await message.answer("⚠ Неверный пароль.")
+
 
 @dp.callback_query(F.data == "show_popular")
 async def show_popular_queries(callback: types.CallbackQuery, state: FSMContext):
+    """Показывает топ-5 популярных вопросов."""
     await callback.answer()
     pq = db_cache.get("popular_queries", {})
-    if not pq: await callback.message.answer("Пока нет популярных запросов."); return
+    if not pq:
+        await callback.message.answer("Пока нет популярных запросов.")
+        return
 
     top_queries = sorted(pq.items(), key=lambda x: x[1], reverse=True)[:5]
     user_popular_cache[callback.from_user.id] = [q[0] for q in top_queries]
@@ -834,98 +1049,175 @@ async def show_popular_queries(callback: types.CallbackQuery, state: FSMContext)
     builder.adjust(1)
     await callback.message.answer("🥶 САМЫЕ ЧАСТЫЕ ВОПРОСЫ", reply_markup=builder.as_markup())
 
+
 @dp.callback_query(F.data.startswith("pop_"))
 async def process_popular_click(callback: types.CallbackQuery, state: FSMContext):
-    await callback.answer(); user_id = callback.from_user.id; idx = int(callback.data.split("_")[1])
+    """Клик по популярному вопросу — отправляем его как запрос."""
+    await callback.answer()
+    user_id = callback.from_user.id
+    idx = int(callback.data.split("_")[1])
     query_list = user_popular_cache.get(user_id, [])
     if idx < len(query_list):
         await message_reply_pop(callback.message, query_list[idx], state)
-    else: await callback.message.answer("⚠ Список устарел. Нажмите кнопку еще раз.")
+    else:
+        await callback.message.answer("⚠ Список устарел. Нажмите кнопку еще раз.")
+
 
 async def message_reply_pop(message: types.Message, text: str, state: FSMContext):
     await message.answer(f"Ваш запрос: {text}")
     await process_user_query(message, text, state)
 
-# --- 11. ГЛАВНЫЙ ОБРАБОТЧИК ТЕКСТА ---
+
+# --- 11. ПРОВЕРКА НА БЕССМЫСЛИЦУ (лол/кек/фак и т.п.) ---
+
+def is_gibberish_text(text: str) -> bool:
+    """
+    Эвристика для коротких бессмысленных сообщений:
+    - пусто / короче 3 символов;
+    - все слова — из списка междометий (лол, кек, фак...);
+    - нет ни одной гласной;
+    - 4+ согласных подряд.
+    """
+    cleaned = re.sub(r"[^\w\s]", "", text.strip().lower())
+    if len(cleaned) < 3:
+        return True
+
+    words = cleaned.split()
+    if words and all(w in GIBBERISH_WORDS for w in words):
+        return True
+
+    if not re.search(r"[аеёиоуыэюяaeiouy]", cleaned):
+        return True
+
+    if re.search(r"[бвгджзйклмнпрстфхцчшщbcdfghjklmnpqrstvwxz]{4,}", cleaned):
+        return True
+
+    return False
+
+
+# --- 12. ГЛАВНЫЙ ОБРАБОТЧИК ТЕКСТА ---
+
 @dp.message(F.text)
 async def global_text_handler(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     role = await get_user_role(user_id)
-    
-    if role == 'librarian':
-        if not message.reply_to_message: 
+
+    # --- Библиотекарь отвечает студенту через Reply ---
+    if role == "librarian":
+        if not message.reply_to_message:
             await message.answer("⚠ Чтобы ответить студенту, зажмите его сообщение и выберите 'Ответ' (Reply).")
             return
+
         key = f"{user_id}:{message.reply_to_message.message_id}"
         target_id = db_cache.get("escalations", {}).get(key)
+
         if target_id:
             try:
                 await bot.send_message(target_id, f"🧐 Ответ библиотекаря:\n\n{message.text}")
                 await send_followup(target_id)
                 await message.answer("✅ Отправлено студенту!")
-                if key in db_cache["escalations"]: 
+
+                if key in db_cache["escalations"]:
                     del db_cache["escalations"][key]
                     await save_data_to_gist()
-                log_event(category="вопрос по базе знаний", action="ответил", case_id=key)
-            except Exception as e: 
+
+                log_and_save(category="вопрос по базе знаний", action="ответил", case_id=key)
+            except Exception as e:
                 await message.answer(f"⚠ Ошибка отправки: {e}")
-        else: 
+        else:
             await message.answer("⚠ Связь потеряна.")
         return
-        
-    if await is_user_blocked(user_id): 
+
+    # --- Заблокирован? ---
+    if await is_user_blocked(user_id):
         await message.answer("⚠ Вы были заблокированы за нарушение правил общения.")
         return
 
+    # --- Режим уточнения книги ---
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
+        # Если пользователь вместо книги снова пишет бессмыслицу — выходим из уточнения
+        if is_gibberish_text(message.text):
+            await state.set_state(BotStates.user_chat)
+            await safe_send_photo(message.chat.id, "6.jpg", "Я не совсем понял. Задайте вопрос по работе библиотеки.")
+            log_and_save(category="непонятно/вне темы", action="отказал", case_id=str(uuid.uuid4())[:8])
+            await send_followup(message.chat.id)
+            return
+
         await process_user_query(message, message.text, state, is_clarification=True)
         return
 
+    # --- Проверка на бессмыслицу ДО обращения к нейросети ---
+    if is_gibberish_text(message.text):
+        case_id = str(uuid.uuid4())[:8]
+        await safe_send_photo(message.chat.id, "6.jpg", "Я не совсем понял. Задайте вопрос по работе библиотеки.")
+        log_and_save(category="непонятно/вне темы", action="отказал", case_id=case_id)
+        await send_followup(message.chat.id)
+        return
+
+    # --- Умный кэш из kb.json (мгновенный ответ без нейросети) ---
     cached_answer = check_smart_cache(message.text)
     if cached_answer:
         case_id = str(uuid.uuid4())[:8]
         db_cache["msg_counter"] = db_cache.get("msg_counter", 0) + 1
         show_fact = (db_cache["msg_counter"] % 4 == 0)
 
+        # Важно: сохраняем в историю, чтобы дизлайк потом привязался к правильному вопросу/ответу
         await add_history(user_id, "user", message.text)
         await add_history(user_id, "assistant", cached_answer)
 
         await message.answer(cached_answer, reply_markup=get_feedback_keyboard(case_id))
-        log_event(category="вопрос по базе знаний", action="ответил", case_id=case_id)
+        log_and_save(category="вопрос по базе знаний", action="ответил", case_id=case_id)
         await send_followup(message.chat.id, show_fact)
         return
 
+    # --- Обычный запрос через нейросеть ---
     await process_user_query(message, message.text, state)
 
-# --- 12. УВЕДОМЛЕНИЕ И ЗАПУСК ---
+
+# --- 13. УВЕДОМЛЕНИЕ И ЗАПУСК ---
+
 async def notify_users_on_startup():
-    await asyncio.sleep(5) 
+    """Рассылка всем известным пользователям, что бот обновился."""
+    await asyncio.sleep(5)
     user_ids = [int(uid) for uid in db_cache.get("users", {}).keys()]
-    if not user_ids: return
+    if not user_ids:
+        return
+
     text = "🚀 **Олег обновился!**\nТеперь я стал ещё умнее и красивее. Задайте вопрос или нажмите /start."
     for user_id in user_ids:
         try:
             await bot.send_message(chat_id=user_id, text=text, parse_mode="Markdown")
-            await asyncio.sleep(0.05) 
-        except Exception: pass
+            await asyncio.sleep(0.05)
+        except Exception:
+            pass
 
-async def handle_ping(request): return web.Response(text="Oleg is running!")
+
+async def handle_ping(request):
+    """Health-check для Render."""
+    return web.Response(text="Oleg is running!")
+
+
 async def start_web_server():
-    app = web.Application(); app.router.add_get('/', handle_ping)
-    runner = web.AppRunner(app); await runner.setup()
+    """Микро-веб-сервер, чтобы Render не убивал контейнер как Web Service."""
+    app = web.Application()
+    app.router.add_get("/", handle_ping)
+    runner = web.AppRunner(app)
+    await runner.setup()
     port = int(os.environ.get("PORT", 10000))
-    site = web.TCPSite(runner, '0.0.0.0', port); await site.start()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
 
 async def main():
     global BOT_USERNAME
     logging.basicConfig(level=logging.INFO)
     print("=== ОЛЕГ ЗАПУЩЕН ===", flush=True)
-    
+
     bot_info = await bot.get_me()
     BOT_USERNAME = bot_info.username
     print(f"--> Username бота: @{BOT_USERNAME}", flush=True)
-    
+
     await load_data_from_gist()
     asyncio.create_task(retry_load_loop())
     asyncio.create_task(auto_save_loop())
@@ -933,6 +1225,7 @@ async def main():
     asyncio.create_task(notify_users_on_startup())
     await start_web_server()
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
