@@ -30,14 +30,21 @@ load_dotenv()
 bot = Bot(token=getenv("TG_TOKEN"))
 dp = Dispatcher(storage=MemoryStorage())
 
-# Таймаут 12 сек — по ТЗ ответ не должен превышать 15 сек
-client = AsyncOpenAI(
+# Клиент Groq. Таймаут на одну модель — 7 сек, общий дедлайн в fallback — 14 сек.
+groq_client = AsyncOpenAI(
     base_url="https://api.groq.com/openai/v1",
     api_key=getenv("GROQ_API_KEY"),
-    timeout=15.0
+    timeout=7.0
 )
 
-MODEL_NAME = "openai/gpt-oss-20b"
+# Список бесплатных моделей Groq. У каждой отдельные лимиты (100 запросов/день, 200K токенов/день).
+# При 429 / ошибке / таймауте пробуем следующую.
+GROQ_MODELS = [
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+]
+
 LIBRARIAN_PASS = getenv("LIBRARIAN_PASSWORD", "admin123")
 GITHUB_TOKEN = getenv("GITHUB_TOKEN")
 GIST_ID = getenv("GIST_ID")
@@ -416,7 +423,7 @@ async def send_to_librarian(
     note: str = "",
     notify_if_none: bool = True,
     extra_markup=None,
-    include_context: bool = True,  # новый флаг: передавать ли блок «--- Контекст ---»
+    include_context: bool = True,
 ):
     librarians = await get_active_librarians()
     if not librarians:
@@ -456,7 +463,10 @@ async def send_to_librarian(
 # --- 6. ПАРСЕР ---
 
 def parse_llm_response(text: str):
+    # Чистим технические артефакты и возможный markdown (Qwen любит ** и `)
     text = text.replace("<|constrain|>", "").replace("<|im_end|>", "").strip()
+    text = text.replace("**", "").replace("`", "")
+
     result = {"category": "off_topic", "topic": "", "answer": "", "need_clarification": False, "clarification_question": ""}
     if not text:
         return result
@@ -526,11 +536,57 @@ def answer_has_invented_numbers(answer: str, kb_text: str) -> bool:
     return False
 
 
-# --- 8. ОСНОВНАЯ ЛОГИКА ---
+# --- 8. FALLBACK МЕЖДУ МОДЕЛЯМИ GROQ ---
+
+async def call_llm_with_fallback(messages, temperature=0.0):
+    """
+    Перебирает бесплатные модели Groq.
+    У каждой модели отдельные лимиты (100 запросов/день, 200K токенов/день).
+    Общий дедлайн — 14 сек, чтобы уложиться в требование «ответ ≤ 15 сек».
+    Возвращает (content, model_name) или (None, None).
+    """
+    deadline = time.time() + 14.0
+
+    for model in GROQ_MODELS:
+        remaining = deadline - time.time()
+        if remaining <= 0.5:
+            print("⏱ Дедлайн 14 сек исчерпан — прекращаем перебор моделей", flush=True)
+            break
+
+        try:
+            response = await asyncio.wait_for(
+                groq_client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    temperature=temperature
+                ),
+                timeout=min(7.0, remaining)
+            )
+            if not response or not response.choices:
+                print(f"⚠️ Модель {model} вернула пустой ответ", flush=True)
+                continue
+
+            content = (response.choices[0].message.content or "").strip()
+            if content:
+                print(f"✅ Ответ от Groq-модели: {model}", flush=True)
+                return content, model
+            else:
+                print(f"⚠️ Модель {model} вернула пустой content", flush=True)
+
+        except asyncio.TimeoutError:
+            print(f"⏱ Модель {model} не ответила за отведённое время", flush=True)
+        except Exception as e:
+            print(f"⚠️ Модель {model} не сработала: {type(e).__name__}: {e}", flush=True)
+
+    return None, None
+
+
+# --- 9. ОСНОВНАЯ ЛОГИКА ---
+
 async def process_user_query(message: types.Message, user_text: str, state: FSMContext, is_clarification: bool = False):
     user_id = message.from_user.id
     case_id = str(uuid.uuid4())[:8]
-    
+
     if not user_text or not user_text.strip():
         return
 
@@ -546,7 +602,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
 
     try:
         status_msg = await message.answer_photo(
-            photo=get_photo("2.jpg"), 
+            photo=get_photo("2.jpg"),
             caption="Обрабатываю запрос... (0 сек.)"
         )
     except Exception:
@@ -601,20 +657,20 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     raw_content = ""
     start_time = time.time()
     try:
-        response = await client.chat.completions.create(
-            model=MODEL_NAME,
+        raw_content, used_model = await call_llm_with_fallback(
             messages=[{"role": "system", "content": sys_prompt}] + history,
-            temperature=0.1
+            temperature=0.0
         )
-        raw_content = response.choices[0].message.content.strip()
     except Exception as e:
-        print(f"🚨 DEBUG: ОШИБКА API GROQ: {repr(e)}", flush=True)
+        print(f"🚨 DEBUG: ОШИБКА LLM: {repr(e)}", flush=True)
 
     elapsed = time.time() - start_time
 
     timer_task.cancel()
-    try: await status_msg.delete()
-    except Exception: pass
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
 
     # F9: недоступность нейросети -> запасной ответ + запись в журнал
     if not raw_content:
@@ -642,7 +698,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         hist = db_cache.get("histories", {}).get(str(user_id), [])
         if hist and hist[-1]["role"] == "user":
             hist.pop()
-            
+
         if category == "profanity":
             warnings = await add_warning(user_id)
             if warnings >= 3:
@@ -653,7 +709,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
             await save_data_to_gist()
         else:
             await safe_send_photo(message.chat.id, "6.jpg", "Я не совсем понял. Задайте вопрос по работе библиотеки.")
-            
+
         if is_clarification:
             await state.set_state(BotStates.user_chat)
         log_and_save(category="непонятно/вне темы", action="отказал", case_id=case_id, response_time=elapsed)
@@ -669,13 +725,14 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
                 clean_book_name = user_text.strip()[:40]
                 update_popular_queries(f"Поиск: {clean_book_name}")
                 await safe_send_photo(
-                    message.chat.id, "3.jpg", 
+                    message.chat.id, "3.jpg",
                     "😊 Спасибо! Передаю ваш запрос библиотекарю с уточнениями."
                 )
                 await send_to_librarian(user_id, orig_req, user_text, orig_case_id)
                 log_and_save(category="заявка", action="передал человеку", case_id=orig_case_id, response_time=elapsed)
             else:
-                if topic: update_popular_queries(topic)
+                if topic:
+                    update_popular_queries(topic)
                 await message.answer(answer, reply_markup=get_feedback_keyboard(case_id))
                 log_and_save(category="вопрос по базе знаний", action="ответил", case_id=case_id, response_time=elapsed)
             await state.set_state(BotStates.user_chat)
@@ -701,7 +758,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
             return
 
     # --- Обычная логика ---
-    if category in ["library_question", "need_clarification"] and topic: 
+    if category in ["library_question", "need_clarification"] and topic:
         update_popular_queries(topic)
 
     if need_clar and category == "need_clarification":
@@ -709,7 +766,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
         await state.update_data(original_request=user_text, case_id=case_id)
         await state.set_state(BotStates.waiting_clarification)
         log_and_save(category="заявка", action="ответил", case_id=case_id, response_time=elapsed)
-        return 
+        return
 
     if category == "need_human":
         if "передал" not in answer.lower() and "библиотекарю" not in answer.lower():
@@ -733,7 +790,7 @@ async def process_user_query(message: types.Message, user_text: str, state: FSMC
     await send_followup(message.chat.id, show_fact)
 
 
-# --- 9. ХЭНДЛЕРЫ КНОПОК ---
+# --- 10. ХЭНДЛЕРЫ КНОПОК ---
 
 @dp.callback_query(F.data.startswith("fb_good_"))
 async def fb_good(callback: types.CallbackQuery):
@@ -799,7 +856,7 @@ async def fb_bad_reason(callback: types.CallbackQuery):
         note=note,
         notify_if_none=False,
         extra_markup=builder.as_markup(),
-        include_context=False  # контекст в дизлайках не показываем
+        include_context=False
     )
 
     log_and_save(category="жалоба", action="передал человеку", case_id=case_id)
@@ -842,7 +899,7 @@ async def call_lib(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.edit_reply_markup(reply_markup=None)
 
 
-# --- 10. КОМАНДЫ БИБЛИОТЕКАРЯ ---
+# --- 11. КОМАНДЫ БИБЛИОТЕКАРЯ ---
 
 @dp.message(Command("report"))
 async def cmd_report(message: types.Message):
@@ -896,7 +953,7 @@ async def cmd_report(message: types.Message):
         f"📂 **По категориям:**\n{cat_str}\n\n"
         f"⚙️ **По действиям:**\n{act_str}"
     )
-    await message.answer(report)
+    await message.answer(report, parse_mode="Markdown")
 
 
 @dp.message(Command("verify"))
@@ -921,7 +978,7 @@ async def cmd_bad_answers(message: types.Message):
         await message.answer("🎉 Пока нет плохих оценок!")
         return
 
-    await message.answer("👎 **Вопросы с плохими ответами (требуют внимания):**")
+    await message.answer("👎 **Вопросы с плохими ответами (требуют внимания):**", parse_mode="Markdown")
 
     for case_id, data in list(bad.items())[-10:]:
         if isinstance(data, dict):
@@ -958,7 +1015,7 @@ async def cmd_add_kb(message: types.Message):
     await message.answer(f"✅ Добавлено в базу знаний!\n\nВ: {q}\nО: {a}")
 
 
-# --- 11. СТАРТ И РОЛИ ---
+# --- 12. СТАРТ И РОЛИ ---
 
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: types.Message, state: FSMContext):
@@ -1103,7 +1160,7 @@ async def message_reply_pop(message: types.Message, text: str, state: FSMContext
     await process_user_query(message, text, state)
 
 
-# --- 12. ГЛАВНЫЙ ОБРАБОТЧИК ТЕКСТА ---
+# --- 13. ГЛАВНЫЙ ОБРАБОТЧИК ТЕКСТА ---
 
 @dp.message(F.text)
 async def global_text_handler(message: types.Message, state: FSMContext):
@@ -1144,7 +1201,6 @@ async def global_text_handler(message: types.Message, state: FSMContext):
     # --- Режим уточнения книги ---
     current_state = await state.get_state()
     if current_state == BotStates.waiting_clarification.state:
-        # Бессмыслицу теперь определяет нейросеть внутри process_user_query
         await process_user_query(message, message.text, state, is_clarification=True)
         return
 
@@ -1163,11 +1219,11 @@ async def global_text_handler(message: types.Message, state: FSMContext):
         await send_followup(message.chat.id, show_fact)
         return
 
-    # --- Обычный запрос через нейросеть (включая gibberish/profanity) ---
+    # --- Обычный запрос через нейросеть ---
     await process_user_query(message, message.text, state)
 
 
-# --- 13. УВЕДОМЛЕНИЕ И ЗАПУСК ---
+# --- 14. УВЕДОМЛЕНИЕ И ЗАПУСК ---
 
 async def notify_users_on_startup():
     await asyncio.sleep(5)
