@@ -567,22 +567,6 @@ async def cmd_report(message: types.Message):
     report = f"📊 **Сводка:**\n👥 Пользователей: {users_count}\n❓ Вопросов в топе: {len(pq)}\n🚨 Активных эскалаций: {esc_count}\n\n🔥 **Топ-3:**\n{top_str}"
     await message.answer(report)
 
-@dp.message(Command("send"))
-async def cmd_send(message: types.Message):
-    role = await get_user_role(message.from_user.id)
-    if role != 'librarian': return
-    
-    parts = message.text.split(maxsplit=2)
-    if len(parts) < 3:
-        await message.answer("⚠️ Формат: `/send 123456789 Текст сообщения`")
-        return
-    
-    try:
-        await bot.send_message(int(parts[1]), f"✉️ **Сообщение от библиотекаря:**\n\n{parts[2]}")
-        await message.answer("✅ Отправлено!")
-    except Exception as e:
-        await message.answer(f"❌ Ошибка: {e}")
-
 @dp.message(Command("bad_answers"))
 async def cmd_bad_answers(message: types.Message):
     role = await get_user_role(message.from_user.id)
@@ -680,7 +664,7 @@ async def process_librarian_role(callback: types.CallbackQuery, state: FSMContex
 async def check_password(message: types.Message, state: FSMContext):
     if message.text == LIBRARIAN_PASS:
         await set_user_role(message.from_user.id, 'librarian')
-        await message.answer("✅ Авторизация успешна и сохранена. Ждите вопросы.\nКоманды: /report, /send, /bad_answers")
+        await message.answer("✅ Авторизация успешна и сохранена. Ждите вопросы.\nКоманды: /report, /bad_answers")
         await state.clear()
     else: 
         await message.answer("⚠ Неверный пароль.")
@@ -727,7 +711,7 @@ async def global_text_handler(message: types.Message, state: FSMContext):
         target_id = db_cache.get("escalations", {}).get(key)
         if target_id:
             try:
-                await bot.send_message(target_id, f"🧐 **Ответ библиотекаря:**\n\n{message.text}")
+                await bot.send_message(target_id, f"🧐 Ответ библиотекаря:\n\n{message.text}")
                 await send_followup(target_id)
                 await message.answer("✅ Отправлено студенту!")
                 if key in db_cache["escalations"]: 
