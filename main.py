@@ -257,10 +257,10 @@ async def run_live_timer(status_message: types.Message):
     seconds = 0
     try:
         while True:
-            await asyncio.sleep(2)
-            seconds += 2
+            await asyncio.sleep(5)
+            seconds += 5
             try: 
-                await status_message.edit_caption(caption=f"⏳ Олег обрабатывает запрос... ({seconds} сек.)")
+                await status_message.edit_caption(caption=f"🤓 Обрабатываю запрос... ({seconds} сек.)")
             except Exception: pass
     except asyncio.CancelledError: pass
 
