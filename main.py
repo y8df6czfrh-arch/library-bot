@@ -291,7 +291,7 @@ async def safe_send_photo(chat_id: int, photo_name: str, caption: str, reply_mar
         print(f"DEBUG: Ошибка отправки фото {photo_name}: {e}", flush=True)
         await bot.send_message(chat_id, caption, reply_markup=reply_markup)
 
-async def send_to_librarian(user_id: int, original_text: str, final_text: str, case_id: str, note: str = "", notify_if_none: bool = True):
+async def send_to_librarian(user_id: int, original_text: str, final_text: str, case_id: str, note: str = "", notify_if_none: bool = True, extra_markup=None):
     librarians = await get_active_librarians()
     if not librarians:
         if notify_if_none:
@@ -311,7 +311,7 @@ async def send_to_librarian(user_id: int, original_text: str, final_text: str, c
         msg_text += f"--- Контекст ---\n{context_text}\n\nReply для ответа."
         
         try:
-            sent_msg = await bot.send_message(chat_id=lib_id, text=msg_text)
+            sent_msg = await bot.send_message(chat_id=lib_id, text=msg_text, reply_markup=extra_markup)
             db_cache.setdefault("escalations", {})[f"{lib_id}:{sent_msg.message_id}"] = user_id
             await save_data_to_gist() 
         except Exception: return False
@@ -558,19 +558,55 @@ async def fb_bad_reason(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     bad_ratings = db_cache.setdefault("bad_ratings", {})
     user_hist = db_cache.get("histories", {}).get(str(user_id), [])
+    
     last_user_msg = next((m["content"] for m in reversed(user_hist) if m["role"] == "user"), "Неизвестный вопрос")
-    bad_ratings[case_id] = {"question": last_user_msg, "reason": reason_text}
+    last_bot_msg = next((m["content"] for m in reversed(user_hist) if m["role"] == "assistant"), "")
+    if not last_bot_msg:
+        last_bot_msg = callback.message.text or callback.message.caption or "Ответ не найден"
+    
+    bad_ratings[case_id] = {
+        "question": last_user_msg,
+        "answer": last_bot_msg,
+        "reason": reason_text
+    }
     await save_data_to_gist()
     
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Спасибо! Отзыв передан библиотекарю.")
     
-    # Уведомляем библиотекарей (без сообщения пользователю, если их нет)
+    # Кнопка "Ответ чат-бота" в уведомлении библиотекарю
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🤖 Ответ чат-бота", callback_data=f"show_bot_ans_{case_id}")
+    
+    note = f"👎 Дизлайк (причина: {reason_text})\n🤖 Ответ Олега: {last_bot_msg}"
     await send_to_librarian(
         user_id, last_user_msg, last_user_msg, case_id,
-        note=f"👎 Дизлайк (причина: {reason_text})",
-        notify_if_none=False
+        note=note,
+        notify_if_none=False,
+        extra_markup=builder.as_markup()
     )
+
+@dp.callback_query(F.data.startswith("show_bot_ans_"))
+async def show_bot_answer(callback: types.CallbackQuery):
+    case_id = callback.data.replace("show_bot_ans_", "")
+    bad = db_cache.get("bad_ratings", {})
+    data = bad.get(case_id)
+    
+    if not data:
+        await callback.answer("Запись не найдена", show_alert=True)
+        return
+    
+    if isinstance(data, dict):
+        q = data.get("question", "Неизвестный вопрос")
+        a = data.get("answer", "Ответ не сохранён")
+        r = data.get("reason", "не указана")
+    else:
+        q = str(data)
+        a = "Ответ не сохранён"
+        r = "не указана"
+    
+    await callback.answer()
+    await callback.message.answer(f"❓ Вопрос: {q}\nПричина дизлайка: {r}\n\n🤖 Ответ чат-бота:\n{a}")
 
 @dp.callback_query(F.data == "call_lib")
 async def call_lib(callback: types.CallbackQuery, state: FSMContext):
@@ -609,16 +645,20 @@ async def cmd_bad_answers(message: types.Message):
     if not bad:
         await message.answer("🎉 Пока нет плохих оценок!")
         return
-        
-    text = "👎 **Вопросы с плохими ответами (требуют внимания):**\n\n"
+    
+    await message.answer("👎 **Вопросы с плохими ответами (требуют внимания):**")
+    
     for case_id, data in list(bad.items())[-10:]:
         if isinstance(data, dict):
             q = data.get("question", "Неизвестный вопрос")
             r = data.get("reason", "не указана")
-            text += f"- {q} — причина: {r}\n"
         else:
-            text += f"- {data}\n"
-    await message.answer(text)
+            q = str(data)
+            r = "не указана"
+        
+        builder = InlineKeyboardBuilder()
+        builder.button(text="😑 Ответ чат-бота", callback_data=f"show_bot_ans_{case_id}")
+        await message.answer(f"Вопрос: {q}\nПричина: {r}", reply_markup=builder.as_markup())
 
 # --- 10. ОСТАЛЬНЫЕ ХЭНДЛЕРЫ ---
 @dp.message(Command("cancel"))
