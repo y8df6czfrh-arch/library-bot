@@ -993,28 +993,6 @@ async def cmd_bad_answers(message: types.Message):
         await message.answer(f"❓ Вопрос: {q}\nПричина: {r}", reply_markup=builder.as_markup())
 
 
-@dp.message(Command("add_kb"))
-async def cmd_add_kb(message: types.Message):
-    role = await get_user_role(message.from_user.id)
-    if role != "librarian":
-        return
-
-    parts = message.text.split("|")
-    if len(parts) != 2:
-        await message.answer("⚠️ Формат: `/add_kb Вопрос | Ответ`")
-        return
-
-    q = parts[0].replace("/add_kb", "").strip()
-    a = parts[1].strip()
-
-    custom_kb = db_cache.setdefault("custom_kb", [])
-    custom_kb.append({"question": q, "answer": a})
-
-    rebuild_kb()
-    await save_data_to_gist()
-    await message.answer(f"✅ Добавлено в базу знаний!\n\nВ: {q}\nО: {a}")
-
-
 # --- 12. СТАРТ И РОЛИ ---
 
 @dp.message(Command("cancel"))
@@ -1117,7 +1095,7 @@ async def check_password(message: types.Message, state: FSMContext):
         await set_user_role(message.from_user.id, "librarian")
         await message.answer(
             "✅ Авторизация успешна и сохранена. Ждите вопросы.\n"
-            "Команды: /report, /verify, /bad_answers, /add_kb"
+            "Команды: /report, /verify, /bad_answers"
         )
         await state.clear()
     else:
