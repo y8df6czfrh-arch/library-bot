@@ -603,10 +603,13 @@ async def fb_bad_reason(callback: types.CallbackQuery):
     bad_ratings = db_cache.setdefault("bad_ratings", {})
     user_hist = db_cache.get("histories", {}).get(str(user_id), [])
     
-    last_user_msg = next((m["content"] for m in reversed(user_hist) if m["role"] == "user"), "Неизвестный вопрос")
-    last_bot_msg = next((m["content"] for m in reversed(user_hist) if m["role"] == "assistant"), "")
+    # Ответ бота берём прямо из сообщения, на котором нажали 👎
+    last_bot_msg = callback.message.text or callback.message.caption or ""
     if not last_bot_msg:
-        last_bot_msg = callback.message.text or callback.message.caption or "Ответ не найден"
+        last_bot_msg = next((m["content"] for m in reversed(user_hist) if m["role"] == "assistant"), "Ответ не найден")
+    
+    # Вопрос берём последний из истории пользователя
+    last_user_msg = next((m["content"] for m in reversed(user_hist) if m["role"] == "user"), "Неизвестный вопрос")
     
     bad_ratings[case_id] = {
         "question": last_user_msg,
@@ -619,9 +622,10 @@ async def fb_bad_reason(callback: types.CallbackQuery):
     await callback.answer("Спасибо! Отзыв передан библиотекарю.")
     
     builder = InlineKeyboardBuilder()
-    builder.button(text="🤖 Ответ чат-бота", callback_data=f"show_bot_ans_{case_id}")
+    builder.button(text="😑 Ответ чат-бота", callback_data=f"show_bot_ans_{case_id}")
     
-    note = f"👎 Дизлайк (причина: {reason_text})\n🤖 Ответ Олега: {last_bot_msg}"
+    # В уведомлении оставляем вопрос и причину, а ответ бота будет по кнопке
+    note = f"👎 Дизлайк (причина: {reason_text})"
     await send_to_librarian(
         user_id, last_user_msg, last_user_msg, case_id,
         note=note,
@@ -641,16 +645,12 @@ async def show_bot_answer(callback: types.CallbackQuery):
         return
     
     if isinstance(data, dict):
-        q = data.get("question", "Неизвестный вопрос")
         a = data.get("answer", "Ответ не сохранён")
-        r = data.get("reason", "не указана")
     else:
-        q = str(data)
         a = "Ответ не сохранён"
-        r = "не указана"
     
     await callback.answer()
-    await callback.message.answer(f"❓ Вопрос: {q}\nПричина дизлайка: {r}\n\n🤖 Ответ чат-бота:\n{a}")
+    await callback.message.answer(f"🤖 Ответ чат-бота:\n{a}")
 
 @dp.callback_query(F.data == "call_lib")
 async def call_lib(callback: types.CallbackQuery, state: FSMContext):
@@ -706,11 +706,11 @@ async def cmd_report(message: types.Message):
     avg_time = round(sum(times) / len(times), 2) if times else 0
 
     report = (
-        f"📊 **Сводка по журналу (F7):**\n"
+        f"Сводка по журналу (F7):**\n"
         f"Всего записей: {total}\n"
         f"Среднее время ответа: {avg_time} сек.\n\n"
-        f"📂 **По категориям:**\n{cat_str}\n\n"
-        f"⚙️ **По действиям:**\n{act_str}"
+        f"По категориям:**\n{cat_str}\n\n"
+        f"По действиям:**\n{act_str}"
     )
     await message.answer(report)
 
@@ -902,6 +902,10 @@ async def global_text_handler(message: types.Message, state: FSMContext):
         case_id = str(uuid.uuid4())[:8]
         db_cache["msg_counter"] = db_cache.get("msg_counter", 0) + 1
         show_fact = (db_cache["msg_counter"] % 4 == 0)
+
+        await add_history(user_id, "user", message.text)
+        await add_history(user_id, "assistant", cached_answer)
+
         await message.answer(cached_answer, reply_markup=get_feedback_keyboard(case_id))
         log_event(category="вопрос по базе знаний", action="ответил", case_id=case_id)
         await send_followup(message.chat.id, show_fact)
