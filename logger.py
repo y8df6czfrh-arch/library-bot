@@ -8,7 +8,7 @@ GENESIS_HASH = "0" * 64
 
 
 def get_last_hash():
-    """Возвращает хэш последней записи журнала или начальный хэш, если журнал пуст/отсутствует."""
+    """Хэш последней записи журнала или начальный хэш, если журнал пуст."""
     if not os.path.exists(LOG_FILE):
         return GENESIS_HASH
 
@@ -26,7 +26,7 @@ def get_last_hash():
 
 
 def calculate_hash(record: dict) -> str:
-    """Считает SHA-256 от тела записи без поля 'hash' (стабильный порядок ключей)."""
+    """SHA-256 от тела записи без поля 'hash' (стабильный порядок ключей)."""
     record_copy = record.copy()
     record_copy.pop("hash", None)
     raw = json.dumps(record_copy, sort_keys=True, ensure_ascii=False)
@@ -35,8 +35,8 @@ def calculate_hash(record: dict) -> str:
 
 def log_event(category: str, action: str, case_id: str = "case_1", response_time: float = 0.0) -> str:
     """
-    F5 + F6: добавляет запись в журнал без персональных данных
-    и возвращает строку JSON (нужна для дублирования в Gist).
+    F5 + F6: добавляет запись в журнал без персональных данных.
+    Возвращает строку JSON (нужна для дублирования в Gist).
     """
     record = {
         "timestamp": datetime.now().isoformat(),
